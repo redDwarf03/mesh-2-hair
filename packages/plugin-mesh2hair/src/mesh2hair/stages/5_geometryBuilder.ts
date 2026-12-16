@@ -5,6 +5,7 @@ import type {
   SegmentedHairVolume,
   TracedStrandCloud,
 } from '../types';
+import { runStepsToCompletion, type ProgressSteps } from '../incremental';
 
 /**
  * Returns the anatomical fiber width scale per UE5/MetaHuman `groom_group_id`:
@@ -142,6 +143,23 @@ export function buildHairBufferGeometry(
     allowedGroupIds?: ReadonlySet<number> | null;
   }
 ): THREE.BufferGeometry {
+  return runStepsToCompletion(
+    buildHairBufferGeometrySteps(cloud, config, options)
+  );
+}
+
+/**
+ * Time-sliceable form of {@link buildHairBufferGeometry}: yields the share of strands built
+ * (`0..1`) every 256 strands and returns the same geometry.
+ */
+export function* buildHairBufferGeometrySteps(
+  cloud: TracedStrandCloud,
+  config: GeometryBuildConfig,
+  options?: {
+    skipInactive?: boolean;
+    allowedGroupIds?: ReadonlySet<number> | null;
+  }
+): ProgressSteps<THREE.BufferGeometry> {
   const { strandCount, pointsPerStrand } = cloud;
   if (strandCount === 0 || pointsPerStrand < 2) {
     return createEmptyHairBufferGeometry();
@@ -199,6 +217,7 @@ export function buildHairBufferGeometry(
   let idxPtr = 0;
 
   for (let outIdx = 0; outIdx < effectiveStrandCount; outIdx++) {
+    if ((outIdx & 255) === 0) yield outIdx / effectiveStrandCount;
     const s = buildStrandIndices ? buildStrandIndices[outIdx] : outIdx;
     const isActive = !activeMask || activeMask[s] !== 0;
 

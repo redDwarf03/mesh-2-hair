@@ -1,3 +1,5 @@
+import type { ProgressSteps } from '../incremental';
+import { runStepsToCompletion, scaleStepProgress } from '../incremental';
 import {
   computeCurvePointTangent,
   stepNormalBishopFrame,
@@ -248,7 +250,7 @@ function writeFacialStrandAttributes(
 // 3. Robust Percentile 3D Sculpted Contour & Coherent Melanin Pigment (eliminates oral-cleft droop
 //    and baked 1D vertical color barcode stripes).
 // ============================================================================
-function generateMustacheZoneStrands(
+function* generateMustacheZoneStrandsSteps(
   mustActiveList: number[],
   quota: number,
   startOffset: number,
@@ -260,7 +262,7 @@ function generateMustacheZoneStrands(
   hitScratch: NearestSurfaceQuery,
   ptsScratch: Float32Array,
   out: FacialCloudBuffers
-): number {
+): ProgressSteps<number> {
   if (quota <= 0 || mustActiveList.length === 0) return 0;
 
   const { samples } = surface;
@@ -622,6 +624,8 @@ function generateMustacheZoneStrands(
 
   let written = 0;
   for (let k = 0; k < quota; k++) {
+    // Checkpoint between strands for time-sliced callers (see incremental.ts)
+    yield k / quota;
     const stratT = (k + 0.14 + 0.72 * rng()) / quota;
     const latBin = binarySearchCumulative(
       latCumWeights,
@@ -1080,7 +1084,7 @@ function generateMustacheZoneStrands(
 // Evenly stratified single-follicle short bristles (3.0–6.0 mm, default 4.5 mm),
 // 18°–24° acute downward-anterior mandibular emergence, stiff straight/slight-arc shaft.
 // ============================================================================
-function generateStubbleZoneStrands(
+function* generateStubbleZoneStrandsSteps(
   stubbleActiveList: number[],
   quota: number,
   startOffset: number,
@@ -1092,7 +1096,7 @@ function generateStubbleZoneStrands(
   hitScratch: NearestSurfaceQuery,
   ptsScratch: Float32Array,
   out: FacialCloudBuffers
-): number {
+): ProgressSteps<number> {
   if (quota <= 0 || stubbleActiveList.length === 0) return 0;
 
   const { samples } = surface;
@@ -1136,6 +1140,8 @@ function generateStubbleZoneStrands(
 
   let written = 0;
   for (let k = 0; k < quota; k++) {
+    // Checkpoint between strands for time-sliced callers (see incremental.ts)
+    yield k / quota;
     const stratT = (k + 0.15 + 0.7 * rng()) / quota;
     const pick = binarySearchCumulative(cum, stratT * totalW);
     const aPos = cand[pick].aPos;
@@ -1234,7 +1240,7 @@ function generateStubbleZoneStrands(
 //   converging onto the supra-orbital ridge spine at an ultra-flat 10°–12° dermal exit angle
 // - Lateral tail: sleek tapered lateral-downward sweep
 // ============================================================================
-function generateEyebrowZoneStrands(
+function* generateEyebrowZoneStrandsSteps(
   browActiveList: number[],
   quota: number,
   startOffset: number,
@@ -1246,7 +1252,7 @@ function generateEyebrowZoneStrands(
   hitScratch: NearestSurfaceQuery,
   ptsScratch: Float32Array,
   out: FacialCloudBuffers
-): number {
+): ProgressSteps<number> {
   if (quota <= 0 || browActiveList.length === 0) return 0;
 
   const { samples } = surface;
@@ -1303,6 +1309,8 @@ function generateEyebrowZoneStrands(
 
   let written = 0;
   for (let k = 0; k < quota; k++) {
+    // Checkpoint between strands for time-sliced callers (see incremental.ts)
+    yield k / quota;
     const stratT = (k + 0.15 + 0.7 * rng()) / quota;
     const pick = binarySearchCumulative(cum, stratT * totalW);
     const aPos = cand[pick].aPos;
@@ -1416,7 +1424,7 @@ function generateEyebrowZoneStrands(
 // Layered mandibular dermal undercoat + sculpted outer volume guard fibers
 // with coarse androgenic wave (decoupled from scalp strandLength & scalp ringlets).
 // ============================================================================
-function generateBeardZoneStrands(
+function* generateBeardZoneStrandsSteps(
   beardActiveList: number[],
   quota: number,
   startOffset: number,
@@ -1428,7 +1436,7 @@ function generateBeardZoneStrands(
   hitScratch: NearestSurfaceQuery,
   ptsScratch: Float32Array,
   out: FacialCloudBuffers
-): number {
+): ProgressSteps<number> {
   if (quota <= 0 || beardActiveList.length === 0) return 0;
 
   const { samples } = surface;
@@ -1479,6 +1487,8 @@ function generateBeardZoneStrands(
 
   let written = 0;
   for (let k = 0; k < quota; k++) {
+    // Checkpoint between strands for time-sliced callers (see incremental.ts)
+    yield k / quota;
     const stratT = (k + 0.15 + 0.7 * rng()) / quota;
     const pick = binarySearchCumulative(cum, stratT * totalW);
     const aPos = cand[pick].aPos;
@@ -1709,6 +1719,36 @@ export function generateFacialHairStrands(
   hitScratch: NearestSurfaceQuery,
   out: FacialCloudBuffers
 ): number {
+  return runStepsToCompletion(
+    generateFacialHairStrandsSteps(
+      facialActivePositions,
+      quotas,
+      startStrandOffset,
+      pointsPerStrand,
+      surface,
+      volume,
+      config,
+      hitScratch,
+      out
+    )
+  );
+}
+
+/**
+ * Time-sliceable form of {@link generateFacialHairStrands}: yields its progress (`0..1`)
+ * between strands and returns the same strand count.
+ */
+export function* generateFacialHairStrandsSteps(
+  facialActivePositions: Uint32Array,
+  quotas: FacialZoneQuotas,
+  startStrandOffset: number,
+  pointsPerStrand: number,
+  surface: AnalyzedSurface,
+  volume: SegmentedHairVolume,
+  config: StrandTraceConfig,
+  hitScratch: NearestSurfaceQuery,
+  out: FacialCloudBuffers
+): ProgressSteps<number> {
   if (quotas.total <= 0 || facialActivePositions.length === 0) return 0;
 
   const { sampleGroupIds } = volume;
@@ -1729,65 +1769,80 @@ export function generateFacialHairStrands(
   const ptsScratch = new Float32Array(pointsPerStrand * 3);
   const baseSeed = config.seed >>> 0;
   let written = 0;
+  // Maps one zone pass (`quota` strands starting at `written`) into this stage's progress
+  const zonePass = (steps: ProgressSteps<number>, quota: number) =>
+    scaleStepProgress(steps, written / quotas.total, quota / quotas.total);
 
   if (quotas.mustache > 0 && mustList.length > 0) {
-    written += generateMustacheZoneStrands(
-      mustList,
-      quotas.mustache,
-      startStrandOffset + written,
-      pointsPerStrand,
-      surface,
-      volume,
-      config,
-      createZoneRng(baseSeed, 0x51a7c3e1),
-      hitScratch,
-      ptsScratch,
-      out
+    written += yield* zonePass(
+      generateMustacheZoneStrandsSteps(
+        mustList,
+        quotas.mustache,
+        startStrandOffset + written,
+        pointsPerStrand,
+        surface,
+        volume,
+        config,
+        createZoneRng(baseSeed, 0x51a7c3e1),
+        hitScratch,
+        ptsScratch,
+        out
+      ),
+      quotas.mustache
     );
   }
   if (quotas.beard > 0 && beardList.length > 0) {
-    written += generateBeardZoneStrands(
-      beardList,
-      quotas.beard,
-      startStrandOffset + written,
-      pointsPerStrand,
-      surface,
-      volume,
-      config,
-      createZoneRng(baseSeed, 0x2b94d8f3),
-      hitScratch,
-      ptsScratch,
-      out
+    written += yield* zonePass(
+      generateBeardZoneStrandsSteps(
+        beardList,
+        quotas.beard,
+        startStrandOffset + written,
+        pointsPerStrand,
+        surface,
+        volume,
+        config,
+        createZoneRng(baseSeed, 0x2b94d8f3),
+        hitScratch,
+        ptsScratch,
+        out
+      ),
+      quotas.beard
     );
   }
   if (quotas.stubble > 0 && stubbleList.length > 0) {
-    written += generateStubbleZoneStrands(
-      stubbleList,
-      quotas.stubble,
-      startStrandOffset + written,
-      pointsPerStrand,
-      surface,
-      volume,
-      config,
-      createZoneRng(baseSeed, 0x73e19a4b),
-      hitScratch,
-      ptsScratch,
-      out
+    written += yield* zonePass(
+      generateStubbleZoneStrandsSteps(
+        stubbleList,
+        quotas.stubble,
+        startStrandOffset + written,
+        pointsPerStrand,
+        surface,
+        volume,
+        config,
+        createZoneRng(baseSeed, 0x73e19a4b),
+        hitScratch,
+        ptsScratch,
+        out
+      ),
+      quotas.stubble
     );
   }
   if (quotas.eyebrows > 0 && browList.length > 0) {
-    written += generateEyebrowZoneStrands(
-      browList,
-      quotas.eyebrows,
-      startStrandOffset + written,
-      pointsPerStrand,
-      surface,
-      volume,
-      config,
-      createZoneRng(baseSeed, 0x94c26f1d),
-      hitScratch,
-      ptsScratch,
-      out
+    written += yield* zonePass(
+      generateEyebrowZoneStrandsSteps(
+        browList,
+        quotas.eyebrows,
+        startStrandOffset + written,
+        pointsPerStrand,
+        surface,
+        volume,
+        config,
+        createZoneRng(baseSeed, 0x94c26f1d),
+        hitScratch,
+        ptsScratch,
+        out
+      ),
+      quotas.eyebrows
     );
   }
 

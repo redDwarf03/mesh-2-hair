@@ -107,6 +107,7 @@ export const ru: TranslationCatalog = {
     curvesUnit: 'кривых',
     guidesUnit: 'гидов',
     msUnit: 'мс',
+    generatingStrands: 'Генерация прядей',
     steps: {
       model: { num: '01', label: 'Модель' },
       semantics: { num: '02', label: 'Разметка' },

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { updateHairBufferGeometryDeformation } from '../stages/5_geometryBuilder';
+import { runStepsToCompletion, type ProgressSteps } from '../incremental';
 import {
   updateHairPhysicsUniforms,
   type StylizedHairMaterial,
@@ -155,6 +156,18 @@ export class ChaosHairSimulator {
    * colliders (Cranium, FaceMask, JawChin, Neck, Shoulders) and stratified 2-guide strand skinning.
    */
   public bind(cloud: TracedStrandCloud, volume: SegmentedHairVolume): void {
+    runStepsToCompletion(this.bindSteps(cloud, volume));
+  }
+
+  /**
+   * Time-sliceable form of {@link bind}: yields a rough progress (`0..1`) between strands and
+   * guides. The simulator is only partly bound until it finishes, so step a simulator that
+   * nothing else uses (#4).
+   */
+  public *bindSteps(
+    cloud: TracedStrandCloud,
+    volume: SegmentedHairVolume
+  ): ProgressSteps<void> {
     this.cloud = cloud;
     const { strandCount, pointsPerStrand } = cloud;
     this.pointsPerStrand = pointsPerStrand;
@@ -284,6 +297,7 @@ export class ChaosHairSimulator {
     const strandSweepDirs = new Float32Array(strandCount * 3);
     const strandCurlRatios = new Float32Array(strandCount);
     for (let s = 0; s < strandCount; s++) {
+      if ((s & 1023) === 0) yield 0;
       const sBase = s * P * 3;
       let arc = 0;
       for (let p = 1; p < P; p++) {
@@ -341,6 +355,7 @@ export class ChaosHairSimulator {
     // 1. Seed with spatially & directionally diverse bucket representatives across (groupId, angle sector, height band, length tier, sweep octant)
     const bucketBest = new Map<number, number>();
     for (let s = 0; s < strandCount; s++) {
+      if ((s & 1023) === 0) yield 0;
       if (activeMask && activeMask[s] === 0) continue;
       const gid = cloud.strandGroupIds[s] ?? 0;
       if (gid > 2) continue;
@@ -465,6 +480,7 @@ export class ChaosHairSimulator {
     const guideCurlRatios = new Float32Array(G);
 
     for (let g = 0; g < G; g++) {
+      if ((g & 15) === 0) yield 0;
       const s = selectedGuides[g];
       this.guideGroupIds[g] = cloud.strandGroupIds[s] ?? 0;
       const srcBase = s * P * 3;
@@ -587,6 +603,7 @@ export class ChaosHairSimulator {
     const fuSq = this.faceUnit * this.faceUnit;
 
     for (let s = 0; s < strandCount; s++) {
+      if ((s & 127) === 0) yield s / strandCount;
       const gid = cloud.strandGroupIds[s] ?? 0;
       if (gid > 2 || G === 0) {
         this.strandGuide0[s] = -1;

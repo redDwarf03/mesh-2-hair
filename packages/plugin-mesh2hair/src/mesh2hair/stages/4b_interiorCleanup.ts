@@ -1,3 +1,5 @@
+import type { ProgressSteps } from '../incremental';
+import { runStepsToCompletion } from '../incremental';
 import {
   computeCurvePointTangent,
   stepNormalBishopFrame,
@@ -271,6 +273,20 @@ export function cleanInteriorMeshStrands(
   volume: SegmentedHairVolume,
   cloud: TracedStrandCloud
 ): TracedStrandCloud {
+  return runStepsToCompletion(
+    cleanInteriorMeshStrandsSteps(surface, volume, cloud)
+  );
+}
+
+/**
+ * Time-sliceable form of {@link cleanInteriorMeshStrands}: yields its progress (`0..1`) between
+ * strands and returns the same cloud.
+ */
+export function* cleanInteriorMeshStrandsSteps(
+  surface: AnalyzedSurface,
+  volume: SegmentedHairVolume,
+  cloud: TracedStrandCloud
+): ProgressSteps<TracedStrandCloud> {
   const S = cloud.strandCount;
   const P = cloud.pointsPerStrand;
   if (S <= 0 || P < 2 || surface.samples.length === 0) {
@@ -317,7 +333,9 @@ export function cleanInteriorMeshStrands(
   const hitsYCoord: number[][] = Array.from({ length: G2 }, () => []);
   const hitsYSign: number[][] = Array.from({ length: G2 }, () => []);
 
+  // Preparation passes yield progress 0 at checkpoints too, so time-sliced callers stay responsive
   for (let t = 0; t < totalTris; t++) {
+    if ((t & 2047) === 0) yield 0;
     const s = samples[t];
     if (s.area < 1e-10) continue;
 
@@ -464,6 +482,7 @@ export function cleanInteriorMeshStrands(
 
   const insideGrid = new Uint8Array(G3);
   for (let iz = 0; iz < G; iz++) {
+    yield 0;
     for (let iy = 0; iy < G; iy++) {
       const cy = minY + (iy + 0.5) * stepY;
       const cz = minZ + (iz + 0.5) * stepZ;
@@ -567,6 +586,7 @@ export function cleanInteriorMeshStrands(
   const diagYZ = Math.hypot(stepY, stepZ);
 
   for (let iz = 0; iz < G; iz++) {
+    yield 0;
     for (let iy = 0; iy < G; iy++) {
       for (let ix = 0; ix < G; ix++) {
         const idx = iz * G2 + iy * G + ix;
@@ -589,6 +609,7 @@ export function cleanInteriorMeshStrands(
   }
 
   for (let iz = G - 1; iz >= 0; iz--) {
+    yield 0;
     for (let iy = G - 1; iy >= 0; iy--) {
       for (let ix = G - 1; ix >= 0; ix--) {
         const idx = iz * G2 + iy * G + ix;
@@ -692,6 +713,7 @@ export function cleanInteriorMeshStrands(
   const oralSkinExcludeMargin = Math.max(0.0045, faceUnit * 0.046);
 
   for (let t = 0; t < totalTris; t++) {
+    if ((t & 2047) === 0) yield 0;
     const zId = triangleZoneIds[t];
     if (zId === -1 || zId === 3 || zId === 4) {
       const s = samples[t];
@@ -871,6 +893,7 @@ export function cleanInteriorMeshStrands(
   const dermNext = new Int32Array(activeSampleIndices.length).fill(-1);
   let hasDermCap = false;
   for (let i = 0; i < activeSampleIndices.length; i++) {
+    if ((i & 2047) === 0) yield 0;
     if (sampleGroupIds[i] !== 0) continue;
     const ry = inferredRootPositions[i * 3 + 1];
     if (ry < chinY) continue;
@@ -1220,6 +1243,8 @@ export function cleanInteriorMeshStrands(
   let culledCount = 0;
 
   for (let sIdx = 0; sIdx < S; sIdx++) {
+    // Checkpoint between strands for time-sliced callers (see incremental.ts)
+    yield sIdx / S;
     const groupId = cloud.strandGroupIds[sIdx];
     const base = sIdx * P * 3;
 

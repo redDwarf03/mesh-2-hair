@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { runStepsToCompletion, type ProgressSteps } from '../incremental';
 import type {
   AnalyzedSurface,
   ExtractedMacroLock,
@@ -209,6 +210,53 @@ export function extractMacroLocks(
     bz: number
   ) => boolean
 ): MacroLockDecomposition {
+  return runStepsToCompletion(
+    extractMacroLocksSteps(
+      surface,
+      semantics,
+      activeSampleIndices,
+      sampleGroupIds,
+      inferredRootPositions,
+      sampleCleanColors,
+      sampleFlowDirections,
+      activeTriangleMask,
+      cranialPolarityDirections,
+      dermalUnderlayerMask,
+      templeUnderlayerFill,
+      cuffAnchors,
+      detachedHairMask,
+      isEmptyExteriorAirBetween,
+    )
+  );
+}
+
+/**
+ * Time-sliceable form of {@link extractMacroLocks}: yields between vertices, passes and locks
+ * (progress `0`, no estimate) and returns the same decomposition.
+ */
+export function* extractMacroLocksSteps(
+  surface: AnalyzedSurface,
+  semantics: FacialSemanticAnalysis,
+  activeSampleIndices: Uint32Array,
+  sampleGroupIds: Uint8Array,
+  inferredRootPositions: Float32Array,
+  sampleCleanColors: Float32Array,
+  sampleFlowDirections?: Float32Array,
+  activeTriangleMask?: Uint8Array,
+  cranialPolarityDirections?: Float32Array,
+  dermalUnderlayerMask?: Uint8Array,
+  templeUnderlayerFill = 0.85,
+  cuffAnchors?: RigidCuffAnchor[],
+  detachedHairMask?: Uint8Array,
+  isEmptyExteriorAirBetween?: (
+    ax: number,
+    ay: number,
+    az: number,
+    bx: number,
+    by: number,
+    bz: number
+  ) => boolean
+): ProgressSteps<MacroLockDecomposition> {
   const { samples, totalTriangles, triWeldedIndices, weldedPositions } =
     surface;
   const WN = weldedPositions.length / 3;
@@ -221,6 +269,7 @@ export function extractMacroLocks(
   // Collect active outer sculpted scalp triangles (groupId === 0, excluding bare dermal underlayer skin)
   const scalpActivePosList: number[] = [];
   for (let i = 0; i < activeSampleIndices.length; i++) {
+    if ((i & 4095) === 0) yield 0;
     if (sampleGroupIds[i] !== 0) continue;
     const tIdx = activeSampleIndices[i];
     if (dermalUnderlayerMask && dermalUnderlayerMask[tIdx] === 1) continue;
@@ -235,6 +284,7 @@ export function extractMacroLocks(
   const scalpActivePos = new Uint32Array(scalpActivePosList);
   const scalpTriIdx = new Uint32Array(M);
   for (let m = 0; m < M; m++) {
+    if ((m & 2047) === 0) yield 0;
     scalpTriIdx[m] = activeSampleIndices[scalpActivePos[m]];
   }
 
@@ -265,6 +315,7 @@ export function extractMacroLocks(
   let posteriorScalpMinY = Infinity;
   let lateralAttachedMinY = Infinity;
   for (let m = 0; m < M; m++) {
+    if ((m & 2047) === 0) yield 0;
     const t = scalpTriIdx[m];
     const s = samples[t];
     if (detachedHairMask && detachedHairMask[t] === 1) {
@@ -322,6 +373,7 @@ export function extractMacroLocks(
   // Build welded-vertex -> incident scalp triangles CSR table
   const vertCounts = new Uint32Array(WN);
   for (let m = 0; m < M; m++) {
+    if ((m & 2047) === 0) yield 0;
     const t = scalpTriIdx[m];
     vertCounts[triWeldedIndices[t * 3]]++;
     vertCounts[triWeldedIndices[t * 3 + 1]]++;
@@ -329,11 +381,13 @@ export function extractMacroLocks(
   }
   const vertOffsets = new Uint32Array(WN + 1);
   for (let w = 0; w < WN; w++) {
+    if ((w & 4095) === 0) yield 0;
     vertOffsets[w + 1] = vertOffsets[w] + vertCounts[w];
   }
   const vertScalpTris = new Uint32Array(vertOffsets[WN]);
   vertCounts.fill(0);
   for (let m = 0; m < M; m++) {
+    if ((m & 2047) === 0) yield 0;
     const t = scalpTriIdx[m];
     for (let k = 0; k < 3; k++) {
       const w = triWeldedIndices[t * 3 + k];
@@ -344,6 +398,7 @@ export function extractMacroLocks(
   // Detect boundary edges of the active scalp mesh (`count === 1` among scalp triangles)
   const edgeMap = new Map<number, number>(); // key -> first scalp tri m (or -2 if shared by >= 2 tris)
   for (let m = 0; m < M; m++) {
+    if ((m & 2047) === 0) yield 0;
     const t = scalpTriIdx[m];
     const w0 = triWeldedIndices[t * 3];
     const w1 = triWeldedIndices[t * 3 + 1];
@@ -378,6 +433,7 @@ export function extractMacroLocks(
   const hasRibbonBoundary = new Uint8Array(M);
 
   for (let m = 0; m < M; m++) {
+    if ((m & 511) === 0) yield 0;
     const aPos = scalpActivePos[m];
     const s = samples[scalpTriIdx[m]];
     const bfx = sampleFlowDirections ? sampleFlowDirections[aPos * 3] : s.fgx;
@@ -557,6 +613,7 @@ export function extractMacroLocks(
 
   // Blend open ribbon boundary alignment across boundary & 1-ring interior strip triangles
   for (let m = 0; m < M; m++) {
+    if ((m & 511) === 0) yield 0;
     let rx = ribbonBoundaryDir[m * 3];
     let ry = ribbonBoundaryDir[m * 3 + 1];
     let rz = ribbonBoundaryDir[m * 3 + 2];
@@ -622,6 +679,7 @@ export function extractMacroLocks(
   const interiorTuckStrength =
     (0.32 + 0.68 * templeFill) * (0.48 + 0.52 * earTuckLengthFactor);
   for (let m = 0; m < M; m++) {
+    if ((m & 511) === 0) yield 0;
     if (!hasEarCutoutBoundary[m] || hasRibbonBoundary[m] > 0) {
       hasEarCutoutBoundary[m] = 0;
       continue;
@@ -646,6 +704,7 @@ export function extractMacroLocks(
     const nextDir = new Float32Array(M * 3);
     const nextWeight = new Float32Array(M);
     for (let ring = 1; ring <= 12; ring++) {
+      yield 0;
       nextDir.set(earCutoutDir);
       nextWeight.set(earCutoutWeight);
       const decay = Math.pow(0.88, ring) * interiorTuckStrength;
@@ -757,7 +816,9 @@ export function extractMacroLocks(
   // 2 directed tangent-smoothing passes (never mixes opposite-flowing locks across partings)
   let smoothScratch = new Float32Array(M * 3);
   for (let pass = 0; pass < 2; pass++) {
+    yield 0;
     for (let m = 0; m < M; m++) {
+      if ((m & 1023) === 0) yield 0;
       const t = scalpTriIdx[m];
       const s = samples[t];
       const fx = lockFlow[m * 3];
@@ -812,6 +873,7 @@ export function extractMacroLocks(
   if (cranialPolarityDirections) {
     const isShortMale = semantics.resolvedHairstyle === 'shortMedium';
     for (let m = 0; m < M; m++) {
+      if ((m & 1023) === 0) yield 0;
       const aPos = scalpActivePos[m];
       const s = samples[scalpTriIdx[m]];
       if (isDetachedM[m] === 1) {
@@ -884,6 +946,7 @@ export function extractMacroLocks(
   const triCellHead = new Int32Array(GRID_BUCKETS).fill(-1);
   const triCellNext = new Int32Array(M).fill(-1);
   for (let m = 0; m < M; m++) {
+    if ((m & 127) === 0) yield 0;
     const s = samples[scalpTriIdx[m]];
     const h = hashGrid3D(
       Math.floor(s.px / triCellSize),
@@ -1997,6 +2060,7 @@ export function extractMacroLocks(
   // Exclude ear-cutout rim triangles on long hairstyles because those triangles funnel BEHIND the ear rather than terminating at the ear!
   const tipSeeds: number[] = [];
   for (let m = 0; m < M; m++) {
+    if ((m & 511) === 0) yield 0;
     if (earTuckLengthFactor > 0.42 && hasEarCutoutBoundary[m] === 1) continue;
     const t = scalpTriIdx[m];
     const s = samples[t];
@@ -2098,6 +2162,7 @@ export function extractMacroLocks(
   const minPrimaryLockLen =
     earTuckLengthFactor > 0.5 ? Math.max(0.18, faceUnit * 0.44) : 0.028;
   for (let i = 0; i < tipSeeds.length && rawLocks.length < 220; i++) {
+    if ((i & 7) === 0) yield 0;
     const mTip = tipSeeds[i];
     if (triMinDistSq[mTip] <= tipMinUncoveredSq) continue;
     const traced = traceBidirectionalLock(mTip);
@@ -2117,10 +2182,12 @@ export function extractMacroLocks(
     hasDetachedBraidOrTail ? 0.016 * 0.016 : isShortHaircut ? 0.017 * 0.017 : 0.021 * 0.021;
   const minPhase2LongLockLen = Math.max(0.22, faceUnit * 0.52);
   while (rawLocks.length < maxMacroLocks) {
+    yield 0;
     let worstM = -1;
     let worstScore = targetCoverDistSq;
 
     for (let m = 0; m < M; m++) {
+      if ((m & 2047) === 0) yield 0;
       const d2 = triMinDistSq[m];
       if (d2 <= targetCoverDistSq) continue;
       const cappedD2 = Math.min(0.16, d2);
@@ -2172,6 +2239,7 @@ export function extractMacroLocks(
   const locks: ExtractedMacroLock[] = new Array(K);
 
   for (let lid = 0; lid < K; lid++) {
+    if ((lid & 3) === 0) yield 0;
     const raw = rawLocks[lid];
     const nRaw = raw.nPts;
     let pts = raw.pts;
@@ -2386,6 +2454,7 @@ export function extractMacroLocks(
   const stationHintDetached = new Uint8Array(totalStations);
 
   for (let lid = 0; lid < K; lid++) {
+    if ((lid & 3) === 0) yield 0;
     const pos = locks[lid].spinePositions;
     const raw = rawLocks[lid];
     const nRaw = raw.nPts;
@@ -2419,6 +2488,7 @@ export function extractMacroLocks(
   const stationRootSum = new Float64Array(totalStations * 3);
 
   for (let m = 0; m < M; m++) {
+    if ((m & 127) === 0) yield 0;
     const t = scalpTriIdx[m];
     const tri = samples[t];
     const triDetached = isDetachedM[m];
@@ -2561,6 +2631,7 @@ export function extractMacroLocks(
   const rootSmoothScratch = new Float32Array(stationCount * 3);
 
   for (let lid = 0; lid < K; lid++) {
+    if ((lid & 3) === 0) yield 0;
     const lk = locks[lid];
     const fallbackHW = THREE.MathUtils.clamp(
       Math.sqrt(Math.max(1e-6, lk.surfaceArea) / Math.max(0.03, lk.arcLength)) *

@@ -7,10 +7,17 @@ export * from './zipBundler';
 export * from './alembicExporter';
 export {
   Mesh2HairPipeline,
+  PipelineRunSupersededError,
   convertMeshToHair,
   type PartialPipelineConfig,
   type PipelineRunOptions,
+  type PreparedPipelineRun,
 } from './Mesh2HairPipeline';
+export {
+  runStepsToCompletion,
+  scaleStepProgress,
+  type ProgressSteps,
+} from './incremental';
 
 // Individual pipeline stages exported for custom / low-level library consumers
 export {
@@ -33,10 +40,12 @@ export { segmentHairVolume } from './stages/3_regionSegmenter';
 export {
   resolveGenerationMethod,
   traceStrandCloud,
+  traceStrandCloudSteps,
 } from './stages/4_strandTracer';
 export {
   buildFlowGuideLinesGeometry,
   buildHairBufferGeometry,
+  buildHairBufferGeometrySteps,
   getGroomGroupWidthScale,
   updateHairBufferGeometryDeformation,
   updateHairBufferGeometryFromCloud,

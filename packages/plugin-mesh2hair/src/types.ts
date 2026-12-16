@@ -200,13 +200,33 @@ export interface Mesh2HairPluginCallbacks {
   onSculptOverlayChange?: (overlay: SculptOverlayState) => void;
   onRootPointsCommit?: (points: HairRootPoint[] | null) => void;
   onRootEditSelectionChange?: (selectedIndex: number) => void;
+  /**
+   * Progress (`0..1`) of a strand regeneration running in the background, `0` while one waits
+   * for the hair steps (they were left during it, or an update made outside them left the shown
+   * strands stale), or `null` once none is pending: reported after the result is committed and
+   * shown, or when it was cancelled by a newer config or has failed.
+   */
+  onStrandGenerationProgress?: (progress: number | null) => void;
+}
+
+export interface Mesh2HairPipelineUpdateOptions extends PipelineRunOptions {
+  /**
+   * On the hair steps, regenerate (segmentation included) a few milliseconds at a time between
+   * browser tasks instead of blocking the main thread; elsewhere the update runs synchronously as
+   * before, and a strand regeneration it calls for waits for the hair steps. The result replaces
+   * what is shown only once complete; a newer update cancels the pending one, and leaving the
+   * hair steps postpones it until they are shown again. Sculpt restores and resets asked for
+   * meanwhile apply to the regenerated strands (kept by an update that traces the same strands,
+   * dropped by one that traces others); a reset is reported to `onSculptCommit` when asked for.
+   */
+  inBackground?: boolean;
 }
 
 export interface Mesh2HairPluginController {
   setWizardStep(step: WizardStepId): void;
   updatePipelineConfig(
     nextConfig: Mesh2HairPipelineConfig,
-    options?: PipelineRunOptions
+    options?: Mesh2HairPipelineUpdateOptions
   ): void;
   updateShaderOnly(shaderConfig: HairShaderConfig): void;
   applyViewportSettings(settings: HairViewportSettings): void;
@@ -218,6 +238,11 @@ export interface Mesh2HairPluginController {
   deleteSelectedRootPoint(): void;
   applyStrandSculptSnapshot(snapshot: StrandSculptSnapshot | null): void;
   resetSculptEdits(): void;
+  /**
+   * Completes a pending background regeneration, or runs one postponed by leaving the hair steps,
+   * now, synchronously, and applies it (for saves, which must match the current config).
+   */
+  finishPendingRegeneration(): void;
   undoBrushStroke(): boolean;
   clearBrushStrokes(): void;
   getManualOverridesSnapshot(): Int8Array | null;

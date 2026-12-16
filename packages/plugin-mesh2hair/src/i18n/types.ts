@@ -105,6 +105,7 @@ export interface TranslationCatalog {
     curvesUnit: string;
     guidesUnit: string;
     msUnit: string;
+    generatingStrands: string;
     steps: {
       model: { num: string; label: string };
       semantics: { num: string; label: string };

@@ -279,6 +279,9 @@ export function Mesh2HairWorkspace({
     useState(true);
   const [exportCompareSource, setExportCompareSource] = useState(false);
   const [isCpuRebuildPending, setIsCpuRebuildPending] = useState(false);
+  const [strandGenerationProgress, setStrandGenerationProgress] = useState<
+    number | null
+  >(null);
   const [referenceHeadSummary, setReferenceHeadSummary] =
     useState<ReferenceHeadSummary | null>(null);
   const [referenceOverlayVisible, setReferenceOverlayVisible] = useState(false);
@@ -486,6 +489,7 @@ export function Mesh2HairWorkspace({
         onRootEditSelectionChange: (idx) => {
           setSelectedRootIndex(idx);
         },
+        onStrandGenerationProgress: setStrandGenerationProgress,
       },
     });
 
@@ -590,7 +594,9 @@ export function Mesh2HairWorkspace({
       cpuRebuildTimerRef.current = window.setTimeout(() => {
         cpuRebuildTimerRef.current = null;
         setIsCpuRebuildPending(false);
-        pluginRef.current?.updatePipelineConfig(nextConfig);
+        pluginRef.current?.updatePipelineConfig(nextConfig, {
+          inBackground: true,
+        });
       }, delayMs);
     },
     []
@@ -642,7 +648,9 @@ export function Mesh2HairWorkspace({
           }
           hairApi.applyManualOverridesSnapshot(nextP.manualOverrides);
         } else if (configChanged) {
-          hairApi.updatePipelineConfig(nextP.config);
+          // On the hair steps, regenerates in the background: the sculpt snapshot below is then
+          // applied to the regenerated strands once they are ready
+          hairApi.updatePipelineConfig(nextP.config, { inBackground: true });
         }
 
         if (
@@ -737,7 +745,9 @@ export function Mesh2HairWorkspace({
       setIsCpuRebuildPending(false);
       setActivePreset(presetId);
       setConfig(nextConfig);
-      pluginRef.current?.updatePipelineConfig(nextConfig);
+      pluginRef.current?.updatePipelineConfig(nextConfig, {
+        inBackground: true,
+      });
     },
     [history]
   );
@@ -781,7 +791,9 @@ export function Mesh2HairWorkspace({
       }
       setIsCpuRebuildPending(false);
       setConfig(nextConfig);
-      pluginRef.current?.updatePipelineConfig(nextConfig);
+      pluginRef.current?.updatePipelineConfig(nextConfig, {
+        inBackground: true,
+      });
     },
     [history]
   );
@@ -1741,6 +1753,15 @@ export function Mesh2HairWorkspace({
   const handleSaveProjectJson = useCallback(() => {
     const hairApi = pluginRef.current;
     if (!hairApi) return;
+    // Save the anchors of the strands of `config`, not of the ones a pending rebuild replaces
+    if (cpuRebuildTimerRef.current !== null) {
+      window.clearTimeout(cpuRebuildTimerRef.current);
+      cpuRebuildTimerRef.current = null;
+      setIsCpuRebuildPending(false);
+      hairApi.updatePipelineConfig(latestConfigRef.current);
+    } else {
+      hairApi.finishPendingRegeneration();
+    }
     const doc = createProjectDocumentV1({
       sourceModelName: stats?.modelName ?? 'model.glb',
       activeExample,
@@ -1975,6 +1996,9 @@ export function Mesh2HairWorkspace({
     if (!hasRestoredWorkspaceRef.current) return;
     const hairApi = pluginRef.current;
     if (!hairApi) return;
+    // Until a pending rebuild is applied, the anchors still belong to the previous strands:
+    // save once it is done (its stats update re-runs this effect)
+    if (isCpuRebuildPending || strandGenerationProgress !== null) return;
 
     const timer = window.setTimeout(() => {
       const doc = createProjectDocumentV1({
@@ -2007,9 +2031,11 @@ export function Mesh2HairWorkspace({
     exportFilter,
     exportSpace,
     exportTransform,
+    isCpuRebuildPending,
     referenceHeadSummary,
     referenceOverlayAdjustment,
     stats,
+    strandGenerationProgress,
     targetImportFrame,
   ]);
 
@@ -2086,7 +2112,7 @@ export function Mesh2HairWorkspace({
         targetFitFailureKind: 'none',
       };
     }
-    if (isCpuRebuildPending) {
+    if (isCpuRebuildPending || strandGenerationProgress !== null) {
       return {
         effectiveTargetFitStatus: 'stale',
         targetFitFailureKind: 'none',
@@ -2126,6 +2152,7 @@ export function Mesh2HairWorkspace({
     isCpuRebuildPending,
     physicalExportMetrics,
     referenceHeadSummary,
+    strandGenerationProgress,
     targetFitLifecycle,
     targetHeadSummary,
     topologyCompatibility,
@@ -3262,6 +3289,7 @@ export function Mesh2HairWorkspace({
       activePreset={activePreset}
       activeExample={activeExample}
       stats={stats}
+      strandGenerationProgress={strandGenerationProgress}
       loading={loading}
       exportingGlb={exportingGlb}
       canUndo={history.status.canUndo}

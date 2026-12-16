@@ -106,6 +106,7 @@ export const en: TranslationCatalog = {
     curvesUnit: 'curves',
     guidesUnit: 'guides',
     msUnit: 'ms',
+    generatingStrands: 'Generating strands',
     steps: {
       model: { num: '01', label: 'Model' },
       semantics: { num: '02', label: 'Markup' },

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { runStepsToCompletion, type ProgressSteps } from '../incremental';
 import {
   computeCurvePointTangent,
   stepSideBishopFrame,
@@ -119,6 +120,17 @@ export function restoreStrandSculptSnapshot(
   cloud: TracedStrandCloud,
   snapshot: StrandSculptSnapshot
 ): boolean {
+  return runStepsToCompletion(restoreStrandSculptSnapshotSteps(cloud, snapshot));
+}
+
+/**
+ * Time-sliceable form of {@link restoreStrandSculptSnapshot}: yields the share of strand frames
+ * recomputed. `cloud` is only partly restored until it finishes.
+ */
+export function* restoreStrandSculptSnapshotSteps(
+  cloud: TracedStrandCloud,
+  snapshot: StrandSculptSnapshot
+): ProgressSteps<boolean> {
   if (
     cloud.strandCount !== snapshot.strandCount ||
     cloud.pointsPerStrand !== snapshot.pointsPerStrand
@@ -133,6 +145,7 @@ export function restoreStrandSculptSnapshot(
   active.set(snapshot.strandActive);
 
   for (let s = 0; s < cloud.strandCount; s++) {
+    if ((s & 1023) === 0) yield s / cloud.strandCount;
     recomputeSingleStrandFrames(cloud, s);
   }
   return true;

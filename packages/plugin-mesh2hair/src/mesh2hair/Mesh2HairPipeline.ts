@@ -24,17 +24,21 @@ import {
   serializeStrandCloudToJSON,
 } from './serializers';
 import { buildZipArchive } from './zipBundler';
+import type { ProgressSteps } from './incremental';
+import { runStepsToCompletion, scaleStepProgress } from './incremental';
 import { extractIntermediateSurface } from './stages/1_surfaceExtractor';
 import { solveSurfaceFlowField } from './stages/2_flowFieldSolver';
-import { segmentHairVolume } from './stages/3_regionSegmenter';
-import { traceStrandCloud } from './stages/4_strandTracer';
+import { segmentHairVolumeSteps } from './stages/3_regionSegmenter';
+import { traceStrandCloudSteps } from './stages/4_strandTracer';
 import {
   buildFlowGuideLinesGeometry,
   buildHairBufferGeometry,
+  buildHairBufferGeometrySteps,
 } from './stages/5_geometryBuilder';
 import {
   captureStrandSculptSnapshot,
   restoreStrandSculptSnapshot,
+  restoreStrandSculptSnapshotSteps,
 } from './groom/StrandSculptEngine';
 import {
   type CanonicalLod0HeadMesh,
@@ -148,12 +152,69 @@ export interface PipelineRunOptions {
 }
 
 /**
+ * Thrown when a time-sliced run ({@link Mesh2HairPipeline.runSteps} or
+ * {@link Mesh2HairPipeline.commitPreparedRun}) finishes after a newer run, a new source, a
+ * re-segmentation or `dispose()`: its result is dropped and never committed.
+ */
+export class PipelineRunSupersededError extends Error {
+  constructor() {
+    super('Mesh2HairPipeline run superseded by a newer pipeline change.');
+    this.name = 'PipelineRunSupersededError';
+  }
+}
+
+/**
  * Stateful, incremental 6-stage Mesh-to-Hair Pipeline Orchestrator.
  *
  * Caches intermediate representations (`AnalyzedSurface`, `SegmentedHairVolume`, `TracedStrandCloud`)
  * so upstream stages are skipped automatically when only downstream parameters (such as ribbon profile,
  * strand width, or GPU shader properties) change.
  */
+/** Share of {@link Mesh2HairPipeline.prepareRunSteps} progress spent tracing strands. */
+const PREPARE_TRACE_PROGRESS_SHARE = 0.85;
+
+interface StagedSegmentation {
+  volume: SegmentedHairVolume;
+  mannequinGeometry: THREE.BufferGeometry;
+  segKey: string;
+  segmentMs: number;
+}
+
+/**
+ * A run computed by {@link Mesh2HairPipeline.prepareRunSteps} and not committed yet: the pipeline
+ * still holds its previous volume and strands.
+ */
+export interface PreparedPipelineRun {
+  /** The volume, strands and geometry the run shows once committed. */
+  readonly volume: SegmentedHairVolume;
+  strands: TracedStrandCloud;
+  readonly mannequinGeometry: THREE.BufferGeometry;
+  /** Set by {@link Mesh2HairPipeline.buildPreparedGeometrySteps}. */
+  hairGeometry: THREE.BufferGeometry | null;
+  readonly token: number;
+  readonly segmentation: StagedSegmentation | null;
+  readonly traced: {
+    untouchedSculptSnapshot: StrandSculptSnapshot;
+    traceKey: string;
+    traceMs: number;
+  } | null;
+  /** `strands` is a staged copy of the committed strands with a sculpt snapshot restored. */
+  sculptedCopy: boolean;
+  geometryMs: number;
+  readonly totalStart: number;
+}
+
+/** Copies every typed array of a strand cloud. */
+function cloneStrandCloud(cloud: TracedStrandCloud): TracedStrandCloud {
+  const copy = { ...cloud } as Record<string, unknown>;
+  for (const [key, value] of Object.entries(cloud)) {
+    if (ArrayBuffer.isView(value)) {
+      copy[key] = (value as unknown as { slice(): unknown }).slice();
+    }
+  }
+  return copy as unknown as TracedStrandCloud;
+}
+
 export class Mesh2HairPipeline {
   private surface: AnalyzedSurface | null = null;
   private volume: SegmentedHairVolume | null = null;
@@ -170,6 +231,8 @@ export class Mesh2HairPipeline {
 
   private lastSegKey = '';
   private lastTraceKey = '';
+  /** Bumped by every change a running `runSteps` generator must not overwrite (see `runSteps`). */
+  private runToken = 0;
 
   private lastAnalyzeMs = 0;
   private lastSegmentMs = 0;
@@ -191,6 +254,7 @@ export class Mesh2HairPipeline {
     this.lastAnalyzeMs = performance.now() - t0;
 
     this.disposeMannequin();
+    this.runToken++;
     this.surface = analyzed;
     this.volume = null;
     this.strands = null;
@@ -598,36 +662,15 @@ export class Mesh2HairPipeline {
     }
 
     const totalStart = performance.now();
-    const segKey = buildSegmentationCacheKey(segConfig);
-    const needsSegment =
-      Boolean(options.forceSegment) ||
-      !this.volume ||
-      !this.mannequinGeometry ||
-      segKey !== this.lastSegKey ||
-      Boolean(segConfig.customFilter);
+    const needsSegment = this.needsSegmentation(segConfig, options);
 
     let segmentMs = 0;
     if (needsSegment) {
-      const tSeg = performance.now();
-      this.volume = segmentHairVolume(this.surface, segConfig);
-      this.disposeMannequin();
-      this.mannequinGeometry = this.volume.buildBaseMannequinGeometry();
-      segmentMs = performance.now() - tSeg;
-      this.lastSegmentMs = segmentMs;
-      this.lastSegKey = segKey;
-      // Segmentation invalidates any previously traced strands until Step 3 runs
-      this.strands = null;
-      this.untouchedSculptSnapshot = null;
-      this.lastTraceKey = '';
-      if (this.referenceHead) {
-        this.referenceAlignment = computeReferenceToSourceAlignment(
-          this.referenceHead,
-          this.surface,
-          this.volume,
-          this.referenceOverlayAdjustment
-        );
-        this.referenceAnchors = null;
-      }
+      const staged = runStepsToCompletion(
+        this.computeSegmentationSteps(this.surface, segConfig)
+      );
+      this.commitSegmentation(staged);
+      segmentMs = staged.segmentMs;
     }
 
     const totalMs = performance.now() - totalStart;
@@ -647,12 +690,123 @@ export class Mesh2HairPipeline {
   }
 
   /**
+   * Whether `runSegmentation` (and so `run`) would re-segment for this config instead of
+   * reusing the cached volume.
+   */
+  private needsSegmentation(
+    segConfig: SegmentationConfig,
+    options: { forceSegment?: boolean } = {}
+  ): boolean {
+    return (
+      Boolean(options.forceSegment) ||
+      !this.volume ||
+      !this.mannequinGeometry ||
+      buildSegmentationCacheKey(segConfig) !== this.lastSegKey ||
+      Boolean(segConfig.customFilter)
+    );
+  }
+
+  /** Segments `surface` without touching the pipeline state (yields progress `0`). */
+  private *computeSegmentationSteps(
+    surface: AnalyzedSurface,
+    segConfig: SegmentationConfig
+  ): ProgressSteps<StagedSegmentation> {
+    const tSeg = performance.now();
+    const volume = yield* segmentHairVolumeSteps(surface, segConfig);
+    yield 0;
+    const mannequinGeometry = volume.buildBaseMannequinGeometry();
+    return {
+      volume,
+      mannequinGeometry,
+      segKey: buildSegmentationCacheKey(segConfig),
+      segmentMs: performance.now() - tSeg,
+    };
+  }
+
+  private commitSegmentation(staged: StagedSegmentation): void {
+    this.runToken++;
+    this.volume = staged.volume;
+    this.disposeMannequin();
+    this.mannequinGeometry = staged.mannequinGeometry;
+    this.lastSegmentMs = staged.segmentMs;
+    this.lastSegKey = staged.segKey;
+    // Segmentation invalidates any previously traced strands until Step 3 runs
+    this.strands = null;
+    this.untouchedSculptSnapshot = null;
+    this.lastTraceKey = '';
+    if (this.referenceHead) {
+      this.referenceAlignment = computeReferenceToSourceAlignment(
+        this.referenceHead,
+        this.surface!,
+        this.volume,
+        this.referenceOverlayAdjustment
+      );
+      this.referenceAnchors = null;
+    }
+  }
+
+  /**
    * Runs Stages 3–5 incrementally, reusing cached segmentation and traced curves whenever valid.
    */
   public run(
     config: Mesh2HairPipelineConfig,
     options: PipelineRunOptions = {}
   ): Mesh2HairBuildOutput {
+    return runStepsToCompletion(this.runSteps(config, options));
+  }
+
+  /**
+   * Time-sliceable form of {@link run}: {@link prepareRunSteps} then {@link commitPreparedRun}.
+   * Closing the generator early (`return()`) leaves the pipeline state untouched.
+   */
+  public *runSteps(
+    config: Mesh2HairPipelineConfig,
+    options: PipelineRunOptions = {}
+  ): ProgressSteps<Mesh2HairBuildOutput> {
+    const prepared = yield* this.prepareRunSteps(config, options);
+    return this.commitPreparedRun(prepared);
+  }
+
+  /**
+   * Computes what {@link run} would produce without changing the pipeline state: yields a
+   * progress (`0..1`) and returns the staged volume, strands and geometry. It is
+   * {@link prepareStrandsSteps} followed by {@link buildPreparedGeometrySteps}.
+   *
+   * Hand the result to {@link commitPreparedRun}, or to {@link discardPreparedRun} to drop it.
+   * Closing the generator early (`return()`) drops what it had staged.
+   */
+  public *prepareRunSteps(
+    config: Mesh2HairPipelineConfig,
+    options: PipelineRunOptions = {}
+  ): ProgressSteps<PreparedPipelineRun> {
+    const prepared = yield* scaleStepProgress(
+      this.prepareStrandsSteps(config, options),
+      0,
+      PREPARE_TRACE_PROGRESS_SHARE
+    );
+    let handedOver = false;
+    try {
+      yield* scaleStepProgress(
+        this.buildPreparedGeometrySteps(prepared, config.geometry),
+        PREPARE_TRACE_PROGRESS_SHARE,
+        1 - PREPARE_TRACE_PROGRESS_SHARE
+      );
+      handedOver = true;
+      return prepared;
+    } finally {
+      if (!handedOver) this.discardPreparedRun(prepared);
+    }
+  }
+
+  /**
+   * First part of {@link prepareRunSteps}: stages the segmentation (when needed, yielding
+   * progress `0`) and the strands (traced, or the committed ones when still valid), with no
+   * geometry yet. Closing it early drops what it had staged.
+   */
+  public *prepareStrandsSteps(
+    config: Mesh2HairPipelineConfig,
+    options: PipelineRunOptions = {}
+  ): ProgressSteps<PreparedPipelineRun> {
     if (!this.surface) {
       throw new Error(
         'Mesh2HairPipeline.run() called before setSource(object3d).'
@@ -660,30 +814,135 @@ export class Mesh2HairPipeline {
     }
 
     const totalStart = performance.now();
-    const segOut = this.runSegmentation(config.segmentation, {
-      forceSegment: options.forceSegment,
-    });
-    const needsSegment = segOut.didResegment;
+    const token = ++this.runToken;
+    const surface = this.surface;
+    let segmentation: StagedSegmentation | null = null;
+    let handedOver = false;
+    try {
+      if (this.needsSegmentation(config.segmentation, options)) {
+        segmentation = yield* this.computeSegmentationSteps(
+          surface,
+          config.segmentation
+        );
+        yield 0;
+      }
+      const volume = segmentation?.volume ?? this.volume!;
 
-    const traceKey = buildTraceCacheKey(config.trace);
-    const needsTrace =
-      options.forceTrace ||
-      needsSegment ||
-      !this.strands ||
-      traceKey !== this.lastTraceKey;
+      const traceKey = buildTraceCacheKey(config.trace);
+      const needsTrace =
+        options.forceTrace ||
+        segmentation !== null ||
+        !this.strands ||
+        traceKey !== this.lastTraceKey;
 
-    let traceMs = 0;
-    if (needsTrace) {
-      const tTrace = performance.now();
-      this.strands = traceStrandCloud(
-        this.surface,
-        this.volume!,
-        config.trace
-      );
-      this.untouchedSculptSnapshot = captureStrandSculptSnapshot(this.strands);
-      traceMs = performance.now() - tTrace;
-      this.lastTraceMs = traceMs;
-      this.lastTraceKey = traceKey;
+      let strands: TracedStrandCloud;
+      let traced: PreparedPipelineRun['traced'] = null;
+      if (needsTrace) {
+        const tTrace = performance.now();
+        strands = yield* traceStrandCloudSteps(surface, volume, config.trace);
+        traced = {
+          untouchedSculptSnapshot: captureStrandSculptSnapshot(strands),
+          traceKey,
+          traceMs: performance.now() - tTrace,
+        };
+        yield 1;
+      } else {
+        strands = this.strands!;
+      }
+
+      handedOver = true;
+      return {
+        volume,
+        strands,
+        mannequinGeometry:
+          segmentation?.mannequinGeometry ?? this.mannequinGeometry!,
+        hairGeometry: null,
+        token,
+        segmentation,
+        traced,
+        sculptedCopy: false,
+        geometryMs: 0,
+        totalStart,
+      };
+    } finally {
+      if (!handedOver) segmentation?.mannequinGeometry.dispose();
+    }
+  }
+
+  /**
+   * Restores a sculpt snapshot (`null`: the untouched strands) onto a prepared run's strands, as
+   * {@link restoreSculptSnapshot} does on committed ones, a slice at a time. Committed strands
+   * that the run reuses are copied first, so what is shown does not change before the commit.
+   * Build the geometry after this. Returns `false`, changing nothing, when the snapshot does not
+   * fit the strands.
+   */
+  public *restorePreparedSculptSteps(
+    prepared: PreparedPipelineRun,
+    snapshot: StrandSculptSnapshot | null
+  ): ProgressSteps<boolean> {
+    const target =
+      snapshot ??
+      prepared.traced?.untouchedSculptSnapshot ??
+      this.untouchedSculptSnapshot;
+    const strands = prepared.strands;
+    if (
+      !target ||
+      strands.strandCount !== target.strandCount ||
+      strands.pointsPerStrand !== target.pointsPerStrand
+    ) {
+      return false;
+    }
+    if (!prepared.traced && !prepared.sculptedCopy) {
+      prepared.strands = cloneStrandCloud(strands);
+      prepared.sculptedCopy = true;
+      yield 0;
+    }
+    return yield* restoreStrandSculptSnapshotSteps(prepared.strands, target);
+  }
+
+  /**
+   * Second part of {@link prepareRunSteps}: builds the hair geometry of the prepared strands,
+   * replacing any built before (yields the share of strands built).
+   */
+  public *buildPreparedGeometrySteps(
+    prepared: PreparedPipelineRun,
+    geometryConfig: GeometryBuildConfig
+  ): ProgressSteps<void> {
+    const tGeo = performance.now();
+    const hairGeometry = yield* buildHairBufferGeometrySteps(
+      prepared.strands,
+      geometryConfig
+    );
+    prepared.hairGeometry?.dispose();
+    prepared.hairGeometry = hairGeometry;
+    prepared.geometryMs = performance.now() - tGeo;
+  }
+
+  /**
+   * Makes a prepared run, geometry built, the pipeline state and returns it as {@link run}
+   * would. If a newer run, `setSource`, re-segmentation or `dispose()` happened since it was
+   * prepared, it drops the run and throws {@link PipelineRunSupersededError} instead.
+   */
+  public commitPreparedRun(prepared: PreparedPipelineRun): Mesh2HairBuildOutput {
+    if (
+      prepared.token !== this.runToken ||
+      !this.surface ||
+      !prepared.hairGeometry
+    ) {
+      this.discardPreparedRun(prepared);
+      throw new PipelineRunSupersededError();
+    }
+
+    if (prepared.segmentation) {
+      this.commitSegmentation(prepared.segmentation);
+    }
+    if (prepared.traced || prepared.sculptedCopy) {
+      this.strands = prepared.strands;
+      if (prepared.traced) {
+        this.untouchedSculptSnapshot = prepared.traced.untouchedSculptSnapshot;
+        this.lastTraceMs = prepared.traced.traceMs;
+        this.lastTraceKey = prepared.traced.traceKey;
+      }
 
       if (this.referenceHead) {
         this.refreshReferenceAlignmentAndAnchors();
@@ -695,26 +954,50 @@ export class Mesh2HairPipeline {
       }
     }
 
-    const tGeo = performance.now();
-    const hairGeometry = buildHairBufferGeometry(this.strands!, config.geometry);
-    const geometryMs = performance.now() - tGeo;
-
-    const totalMs = performance.now() - totalStart;
-
     return {
       surface: this.surface,
       volume: this.volume!,
       strands: this.strands!,
-      hairGeometry,
+      hairGeometry: prepared.hairGeometry,
       mannequinGeometry: this.mannequinGeometry!,
       timings: {
         analyzeMs: this.lastAnalyzeMs,
-        segmentMs: segOut.timings.segmentMs,
-        traceMs: traceMs || this.lastTraceMs,
-        geometryMs,
-        totalMs,
+        segmentMs: prepared.segmentation?.segmentMs || this.lastSegmentMs,
+        traceMs: prepared.traced?.traceMs || this.lastTraceMs,
+        geometryMs: prepared.geometryMs,
+        totalMs: performance.now() - prepared.totalStart,
       },
     };
+  }
+
+  /** Releases the geometry a prepared run staged, without committing it. */
+  public discardPreparedRun(prepared: PreparedPipelineRun): void {
+    prepared.segmentation?.mannequinGeometry.dispose();
+    prepared.hairGeometry?.dispose();
+    prepared.hairGeometry = null;
+  }
+
+  /** Whether the committed strands are those `config` traces (segmentation and trace settings). */
+  public isStrandCloudCurrent(config: Mesh2HairPipelineConfig): boolean {
+    return (
+      this.strands !== null &&
+      !this.needsSegmentation(config.segmentation) &&
+      buildTraceCacheKey(config.trace) === this.lastTraceKey
+    );
+  }
+
+  /** Whether two configs trace the same strands (same segmentation and trace settings). */
+  public tracesSameStrands(
+    a: Mesh2HairPipelineConfig,
+    b: Mesh2HairPipelineConfig
+  ): boolean {
+    return (
+      !a.segmentation.customFilter &&
+      !b.segmentation.customFilter &&
+      buildSegmentationCacheKey(a.segmentation) ===
+        buildSegmentationCacheKey(b.segmentation) &&
+      buildTraceCacheKey(a.trace) === buildTraceCacheKey(b.trace)
+    );
   }
 
   /**
@@ -1051,6 +1334,7 @@ export class Mesh2HairPipeline {
 
   public dispose(): void {
     this.disposeMannequin();
+    this.runToken++;
     this.surface = null;
     this.volume = null;
     this.strands = null;

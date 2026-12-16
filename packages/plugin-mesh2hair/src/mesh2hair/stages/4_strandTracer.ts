@@ -1,3 +1,5 @@
+import type { ProgressSteps } from '../incremental';
+import { runStepsToCompletion, scaleStepProgress } from '../incremental';
 import {
   computeCurvePointTangent,
   stepNormalBishopFrame,
@@ -12,10 +14,10 @@ import type {
   SurfaceSample,
   TracedStrandCloud,
 } from '../types';
-import { cleanInteriorMeshStrands } from './4b_interiorCleanup';
+import { cleanInteriorMeshStrandsSteps } from './4b_interiorCleanup';
 import {
   computeFacialHairBudget,
-  generateFacialHairStrands,
+  generateFacialHairStrandsSteps,
 } from './4c_facialHairModel';
 
 /** Fast deterministic PRNG (Mulberry32) */
@@ -543,7 +545,7 @@ function finalizeStrandGeometryAndAttributes(
  *   3) Applies smooth C∞ cranial-dense curve parameterization (`~1.6–2.4 cm` segments over the skull dome & ear arch)
  *      plus strict 24-bin ear-pinna contour & bare mannequin skin non-penetration.
  */
-function expandMacroLockStrands(
+function* expandMacroLockStrandsSteps(
   locks: ExtractedMacroLock[],
   macroStrandBudget: number,
   startStrandOffset: number,
@@ -565,7 +567,7 @@ function expandMacroLockStrands(
     strandGroupIds: Uint8Array;
     strandGuideFlags: Uint8Array;
   }
-): number {
+): ProgressSteps<number> {
   if (locks.length === 0 || macroStrandBudget <= 0) return 0;
 
   const lockCount = locks.length;
@@ -1661,6 +1663,8 @@ function expandMacroLockStrands(
         : 0;
 
     for (let f = 0; f < budget; f++) {
+      // Checkpoint between fibers for time-sliced callers (see incremental.ts)
+      yield (outIdx - startStrandOffset) / macroStrandBudget;
       const isMasterGuide = f === 0;
       const sc = subClumps[f % subClumpCount];
       const isBasalCushion =
@@ -1723,6 +1727,7 @@ function expandMacroLockStrands(
         : rootDepthRatio * 2.1;
 
     for (let k = 0; k < scalpBedBudget; k++) {
+      yield (outIdx - startStrandOffset) / macroStrandBudget;
       const targetW = ((k + rng()) / scalpBedBudget) * scalpBedTotalW;
       const bedIdx = pickByCumulativeWeight(scalpBedCumArr, targetW);
       const activePos = scalpBedPos[bedIdx];
@@ -2547,7 +2552,7 @@ function traceVolumetricGuidePath(
  * Traces strands over a subset of active triangle positions (`subsetActivePositions`)
  * using Classic zone-isolated volumetric flow-field streamlines & Master Clump Guides.
  */
-function traceFlowFieldSubset(
+function* traceFlowFieldSubsetSteps(
   subsetActivePositions: Uint32Array,
   subsetCumWeights: Float64Array,
   subsetTotalWeight: number,
@@ -2570,7 +2575,7 @@ function traceFlowFieldSubset(
     strandGroupIds: Uint8Array;
     strandGuideFlags: Uint8Array;
   }
-): number {
+): ProgressSteps<number> {
   if (
     subsetActivePositions.length === 0 ||
     subsetTotalWeight <= 0 ||
@@ -2828,6 +2833,8 @@ function traceFlowFieldSubset(
   const rawPts = new Float32Array(pointsPerStrand * 3);
 
   for (let i = 0; i < strandBudget; i++) {
+    // Checkpoint between strands for time-sliced callers (see incremental.ts)
+    yield i / strandBudget;
     const outStrandIdx = startStrandOffset + i;
     const strandIdRand = rng();
     const layerRoll = rng();
@@ -3139,7 +3146,7 @@ function traceFlowFieldSubset(
  * - Visible in both **Result** (`TracedStrandCloud` -> `buildHairBufferGeometry`) and **both exports** (`.ABC` & Blender Bundle),
  *   contributing its own stratified simulation guide curves (`strandGuideFlags = 1`).
  */
-function traceScalpShortCoverageLayer(
+function* traceScalpShortCoverageLayerSteps(
   shortBudget: number,
   startStrandOffset: number,
   pointsPerStrand: number,
@@ -3159,7 +3166,7 @@ function traceScalpShortCoverageLayer(
     strandGroupIds: Uint8Array;
     strandGuideFlags: Uint8Array;
   }
-): number {
+): ProgressSteps<number> {
   if (shortBudget <= 0) return 0;
 
   const {
@@ -3543,6 +3550,8 @@ function traceScalpShortCoverageLayer(
   let attempts = 0;
 
   while (emitted < shortBudget && attempts < maxAttempts) {
+    // Checkpoint between attempts for time-sliced callers (see incremental.ts)
+    yield emitted / shortBudget;
     attempts++;
     const pick = pickByCumulativeWeight(cumWeights, shortRng() * weightTotal);
     const fade = candFade[pick];
@@ -3838,6 +3847,21 @@ export function traceStrandCloud(
   volume: SegmentedHairVolume,
   config: StrandTraceConfig
 ): TracedStrandCloud {
+  return runStepsToCompletion(traceStrandCloudSteps(surface, volume, config));
+}
+
+/** Share of the trace progress given to strand emission; interior cleanup takes the rest. */
+const TRACE_EMISSION_PROGRESS_SHARE = 0.8;
+
+/**
+ * Time-sliceable form of {@link traceStrandCloud}: yields its progress (`0..1`) between strands
+ * and returns the same cloud. Draining it in one call is exactly `traceStrandCloud`.
+ */
+export function* traceStrandCloudSteps(
+  surface: AnalyzedSurface,
+  volume: SegmentedHairVolume,
+  config: StrandTraceConfig
+): ProgressSteps<TracedStrandCloud> {
   const rng = createRng(config.seed);
   const resolvedMethod = resolveGenerationMethod(volume, config);
   const safeRawCount = Number.isFinite(config.strandCount)
@@ -3984,6 +4008,13 @@ export function traceStrandCloud(
   };
 
   let written = 0;
+  // Maps one emission pass (`budget` strands starting at `written`) into the overall progress
+  const emissionPass = (steps: ProgressSteps<number>, budget: number) =>
+    scaleStepProgress(
+      steps,
+      (written / strandCount) * TRACE_EMISSION_PROGRESS_SHARE,
+      (budget / strandCount) * TRACE_EMISSION_PROGRESS_SHARE
+    );
 
   // 1. Scalp Hair Generation (100% dedicated to Stylized Macro-Locks + Curved Intra-Lock Basal Cushion, or Flow Field)
   if (scalpBudget > 0) {
@@ -3999,33 +4030,39 @@ export function traceStrandCloud(
       resolvedMethod === 'macroLocks' &&
       volume.macroLocks.locks.length > 0
     ) {
-      written += expandMacroLockStrands(
-        volume.macroLocks.locks,
-        primaryScalpBudget,
-        written,
-        pointsPerStrand,
-        config,
-        surface,
-        volume,
-        rng,
-        hitScratch,
-        strandWidthScales,
-        cloudOut
+      written += yield* emissionPass(
+        expandMacroLockStrandsSteps(
+          volume.macroLocks.locks,
+          primaryScalpBudget,
+          written,
+          pointsPerStrand,
+          config,
+          surface,
+          volume,
+          rng,
+          hitScratch,
+          strandWidthScales,
+          cloudOut
+        ),
+        primaryScalpBudget
       );
     } else {
-      written += traceFlowFieldSubset(
-        new Uint32Array(scalpPosList),
-        new Float64Array(scalpWeights),
-        scalpWeightSum,
-        primaryScalpBudget,
-        written,
-        pointsPerStrand,
-        surface,
-        volume,
-        config,
-        rng,
-        hitScratch,
-        cloudOut
+      written += yield* emissionPass(
+        traceFlowFieldSubsetSteps(
+          new Uint32Array(scalpPosList),
+          new Float64Array(scalpWeights),
+          scalpWeightSum,
+          primaryScalpBudget,
+          written,
+          pointsPerStrand,
+          surface,
+          volume,
+          config,
+          rng,
+          hitScratch,
+          cloudOut
+        ),
+        primaryScalpBudget
       );
     }
 
@@ -4116,34 +4153,40 @@ export function traceStrandCloud(
       };
 
       if (refillWeightSum > 1e-9 && refillPosList.length > 0) {
-        written += traceFlowFieldSubset(
-          new Uint32Array(refillPosList),
-          new Float64Array(refillCumWeights),
-          refillWeightSum,
-          refillBudget,
-          written,
-          pointsPerStrand,
-          surface,
-          volume,
-          refillConfig,
-          rng,
-          hitScratch,
-          cloudOut
+        written += yield* emissionPass(
+          traceFlowFieldSubsetSteps(
+            new Uint32Array(refillPosList),
+            new Float64Array(refillCumWeights),
+            refillWeightSum,
+            refillBudget,
+            written,
+            pointsPerStrand,
+            surface,
+            volume,
+            refillConfig,
+            rng,
+            hitScratch,
+            cloudOut
+          ),
+          refillBudget
         );
       } else {
-        written += traceFlowFieldSubset(
-          new Uint32Array(scalpPosList),
-          new Float64Array(scalpWeights),
-          scalpWeightSum,
-          refillBudget,
-          written,
-          pointsPerStrand,
-          surface,
-          volume,
-          config,
-          rng,
-          hitScratch,
-          cloudOut
+        written += yield* emissionPass(
+          traceFlowFieldSubsetSteps(
+            new Uint32Array(scalpPosList),
+            new Float64Array(scalpWeights),
+            scalpWeightSum,
+            refillBudget,
+            written,
+            pointsPerStrand,
+            surface,
+            volume,
+            config,
+            rng,
+            hitScratch,
+            cloudOut
+          ),
+          refillBudget
         );
       }
     }
@@ -4152,16 +4195,19 @@ export function traceStrandCloud(
     //     Fills dermal scalp coverage from the active hair mask & styled flow with smooth supra-auricular & occipital nape fades,
     //     strictly excluding forehead, ears, and facial zones while keeping 100% of long-lock silhouette & PRNG invariance.
     if (shortScalpBudget > 0) {
-      written += traceScalpShortCoverageLayer(
-        shortScalpBudget,
-        written,
-        pointsPerStrand,
-        surface,
-        volume,
-        config,
-        hitScratch,
-        strandWidthScales,
-        cloudOut
+      written += yield* emissionPass(
+        traceScalpShortCoverageLayerSteps(
+          shortScalpBudget,
+          written,
+          pointsPerStrand,
+          surface,
+          volume,
+          config,
+          hitScratch,
+          strandWidthScales,
+          cloudOut
+        ),
+        shortScalpBudget
       );
     }
   }
@@ -4169,16 +4215,19 @@ export function traceStrandCloud(
   // 2. Dedicated Biometric Facial Hair Generation (Mustache `groupId = 1`, Beard `groupId = 2`, Stubble `3`, Eyebrows `4`)
   //    Uses independent additive quotas & per-zone PRNGs so facial vegetation never steals curves from or mutates Scalp Hair!
   if (facialQuotas.total > 0 && facialPosList.length > 0) {
-    written += generateFacialHairStrands(
-      new Uint32Array(facialPosList),
-      facialQuotas,
-      written,
-      pointsPerStrand,
-      surface,
-      volume,
-      config,
-      hitScratch,
-      cloudOut
+    written += yield* emissionPass(
+      generateFacialHairStrandsSteps(
+        new Uint32Array(facialPosList),
+        facialQuotas,
+        written,
+        pointsPerStrand,
+        surface,
+        volume,
+        config,
+        hitScratch,
+        cloudOut
+      ),
+      facialQuotas.total
     );
   }
 
@@ -4229,7 +4278,11 @@ export function traceStrandCloud(
   };
 
   if (config.autoCleanInterior ?? true) {
-    return cleanInteriorMeshStrands(surface, volume, rawCloud);
+    return yield* scaleStepProgress(
+      cleanInteriorMeshStrandsSteps(surface, volume, rawCloud),
+      TRACE_EMISSION_PROGRESS_SHARE,
+      1 - TRACE_EMISSION_PROGRESS_SHARE
+    );
   }
   return rawCloud;
 }

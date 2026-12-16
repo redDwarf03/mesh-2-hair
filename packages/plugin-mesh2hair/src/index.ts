@@ -28,6 +28,7 @@ export type {
   ExportPreviewConfig,
   HairStats,
   HairViewportSettings,
+  Mesh2HairPipelineUpdateOptions,
   Mesh2HairPluginCallbacks,
   Mesh2HairPluginController,
   Mesh2HairPluginHistorySlice,

@@ -11,6 +11,7 @@ import type {
 import {
   ChaosHairSimulator,
   Mesh2HairPipeline,
+  PipelineRunSupersededError,
   TargetTopologyMismatchError,
   applyBrushSculptDab,
   applyReferenceAlignmentToObject3D,
@@ -29,7 +30,9 @@ import {
   mapReferencePointToSourceSpace,
   resolveExportGroupIdList,
   resolveGenerationMethod,
+  runStepsToCompletion,
   sanitizeGroomExportTransform,
+  scaleStepProgress,
   sanitizeReferenceOverlayAdjustment,
   updateHairBufferGeometryFromCloud,
   updateHairShaderUniforms,
@@ -43,8 +46,11 @@ import {
   type GroomSculptConfig,
   type HairRootPoint,
   type HairShaderConfig,
+  type Mesh2HairBuildOutput,
   type Mesh2HairPipelineConfig,
   type PipelineRunOptions,
+  type PreparedPipelineRun,
+  type ProgressSteps,
   type ReferenceOverlayAdjustment,
   type ReferenceToSourceAlignment,
   type SculptViewportContext,
@@ -55,11 +61,13 @@ import {
   type TargetHeadSurface,
   type TargetImportFrame,
   type TopologyCompatibilityResult,
+  type TracedStrandCloud,
 } from './mesh2hair';
 import type {
   BlenderMetaHumanZipResult,
   ExportPreviewConfig,
   HairViewportSettings,
+  Mesh2HairPipelineUpdateOptions,
   Mesh2HairPluginCallbacks,
   Mesh2HairPluginController,
   ReferenceHeadSummary,
@@ -72,6 +80,77 @@ export interface CreateMesh2HairPluginOptions {
   initialConfig: Mesh2HairPipelineConfig;
   initialViewport: HairViewportSettings;
   callbacks: Mesh2HairPluginCallbacks;
+}
+
+/** Work budget of one background regeneration slice, leaving the rest of the frame free. */
+const BACKGROUND_SLICE_MS = 12;
+/** Minimum delay between two progress callbacks, so the UI does not re-render every slice. */
+const PROGRESS_REPORT_INTERVAL_MS = 100;
+/** Progress shares of a background run: strands (segmentation included), geometry, then physics binding. */
+const BACKGROUND_STRANDS_PROGRESS_SHARE = 0.75;
+const BACKGROUND_GEOMETRY_PROGRESS_SHARE = 0.15;
+
+/** What a background run hands over once done: nothing of it is shown or committed yet. */
+interface BackgroundRunResult {
+  prepared: PreparedPipelineRun;
+  /** A fresh simulator already bound to the prepared strands. */
+  simulator: ChaosHairSimulator;
+  /** Whether the prepared strands carry sculpt edits once the sculpt operations are applied. */
+  sculptEdits: boolean;
+}
+
+/** A sculpt restore (undo / redo, `reset: false`) or a sculpt reset. */
+interface SculptOperation {
+  snapshot: StrandSculptSnapshot | null;
+  reset: boolean;
+}
+
+/**
+ * Sculpt operations asked for while a regeneration was pending or postponed, in order. They
+ * belong to the strands of `config`: they are replayed on the strands of the next run that
+ * traces the same strands, before its geometry is built, and dropped by one that traces others.
+ */
+interface PendingSculptOperations {
+  config: Mesh2HairPipelineConfig;
+  operations: SculptOperation[];
+}
+
+/** A regeneration advancing a slice at a time (see `startBackgroundPipelineRun`). */
+interface BackgroundPipelineRun {
+  steps: ProgressSteps<BackgroundRunResult>;
+  config: Mesh2HairPipelineConfig;
+  /** Whether it traces new strands rather than keeping the shown ones (then without sculpt edits). */
+  retraces: boolean;
+  prevStrands: TracedStrandCloud | null;
+  cancelScheduledSlice: (() => void) | null;
+  lastProgressReportMs: number;
+}
+
+/** A key of a geometry config that does not depend on the order of its fields. */
+function geometryConfigKey(geometry: Mesh2HairPipelineConfig['geometry']): string {
+  return JSON.stringify(geometry, Object.keys(geometry).sort());
+}
+
+/**
+ * Runs `task` in a later macrotask and returns a cancel function. In a browser window a
+ * MessageChannel avoids the 4 ms clamp of nested `setTimeout(0)`; elsewhere (Node) it uses a timeout.
+ */
+function scheduleMacrotask(task: () => void): () => void {
+  if (typeof window !== 'undefined' && typeof MessageChannel === 'function') {
+    const channel = new MessageChannel();
+    let cancelled = false;
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      if (!cancelled) task();
+    };
+    channel.port2.postMessage(null);
+    return () => {
+      cancelled = true;
+      channel.port1.close();
+    };
+  }
+  const handle = setTimeout(task, 0);
+  return () => clearTimeout(handle);
 }
 
 const _localHitPoint = new THREE.Vector3();
@@ -352,6 +431,23 @@ class Mesh2HairPluginRuntime
     geometryMs: 0,
     totalMs: 0,
   };
+  private backgroundRun: BackgroundPipelineRun | null = null;
+  /**
+   * A regeneration is postponed until the hair steps are shown again, which restart it: a
+   * background run dropped on leaving them, or an update made outside them that left the shown
+   * strands or hair geometry stale. Until then it counts as pending (progress `0`), so saves wait
+   * for its strands.
+   */
+  private resumeRegenerationInHairStep = false;
+  private pendingSculptOperations: PendingSculptOperations | null = null;
+  /**
+   * Other strands were asked for since the shown sculpted ones were committed. A synchronous run
+   * would have replaced them then, so the next run traces afresh even for a config that matches
+   * them, rather than bringing their sculpt edits back.
+   */
+  private committedSculptSuperseded = false;
+  /** {@link geometryConfigKey} of the geometry config the shown hair geometry was built with. */
+  private shownGeometryKey: string | null = null;
 
   private isDraggingPhysicsHead = false;
   private lastDragClientX = 0;
@@ -733,6 +829,8 @@ class Mesh2HairPluginRuntime
   // ============================================================================
 
   public onModelLoaded(rawScene: THREE.Object3D, name: string): void {
+    this.cancelBackgroundPipelineRun();
+    this.clearPostponedRegeneration();
     const analyzed = this.pipeline.setSource(rawScene, name, 1.8);
 
     this.manualOverrides = new Int8Array(analyzed.totalTriangles);
@@ -915,13 +1013,18 @@ class Mesh2HairPluginRuntime
     if (e.shiftKey) return false;
 
     // 2. Blender-style Hair Curves Sculpt tools
-    if (
+    const wantsSculptStroke =
       this.sculptConfig.enabled &&
       manipMode === 'orbit' &&
       !this.brushConfig.enabled &&
-      !this.physicsConfig.enabled &&
-      this.pipeline.getStrandCloud()
-    ) {
+      !this.physicsConfig.enabled;
+    if (wantsSculptStroke && this.backgroundRun) {
+      // The strands are being regenerated (progress shown in the sidebar): a stroke now would edit
+      // strands about to be replaced, so it is ignored instead of freezing the page to finish them
+      e.stopPropagation();
+      return true;
+    }
+    if (wantsSculptStroke && this.pipeline.getStrandCloud()) {
       this.sculptPointerInside = true;
       this.sculptHoverX = ptr.localX;
       this.sculptHoverY = ptr.localY;
@@ -1720,6 +1823,8 @@ class Mesh2HairPluginRuntime
   public applyStrandSculptSnapshot(
     snapshot: StrandSculptSnapshot | null
   ): void {
+    // Undo / redo restore the sculpt of the config being regenerated: apply it to those strands
+    if (this.deferSculptOperation({ snapshot, reset: false })) return;
     const cloud = this.pipeline.getStrandCloud();
     if (!cloud) return;
     if (!this.pipeline.restoreSculptSnapshot(snapshot)) return;
@@ -1736,6 +1841,19 @@ class Mesh2HairPluginRuntime
   }
 
   public resetSculptEdits(): void {
+    if (this.isRegenerationPending()) {
+      // Recorded in history now, as a synchronous reset is, then applied to the regenerated
+      // strands; nothing to reset when those will carry no sculpt edits
+      if (!this.pendingResultHasSculptEdits()) return;
+      this.deferSculptOperation({ snapshot: null, reset: true });
+      this.callbacks.onSculptCommit?.(null);
+      return;
+    }
+    this.resetShownSculptEdits(true);
+  }
+
+  /** Removes the sculpt edits of the shown strands; `report` records the reset in history. */
+  private resetShownSculptEdits(report: boolean): void {
     const cloud = this.pipeline.getStrandCloud();
     if (!cloud || !this.hasSculptEdits) return;
     if (this.pipeline.restoreSculptSnapshot(null)) {
@@ -1747,7 +1865,7 @@ class Mesh2HairPluginRuntime
       );
       this.rebindSimulatorAfterSculpt();
       this.emitCurrentStats();
-      this.callbacks.onSculptCommit?.(null);
+      if (report) this.callbacks.onSculptCommit?.(null);
       this.ctx.requestRender();
     }
   }
@@ -2536,7 +2654,7 @@ class Mesh2HairPluginRuntime
 
   public updatePipelineConfig(
     nextConfig: Mesh2HairPipelineConfig,
-    options?: PipelineRunOptions
+    options?: Mesh2HairPipelineUpdateOptions
   ): void {
     this.currentConfig = {
       segmentation: {
@@ -2548,6 +2666,14 @@ class Mesh2HairPluginRuntime
       geometry: { ...nextConfig.geometry },
       shader: { ...nextConfig.shader },
     };
+    this.dropSculptOperationsForOtherStrands(this.currentConfig, options);
+    if (
+      this.hasSculptEdits &&
+      this.pipeline.getStrandCloud() &&
+      this.regenerationRetraces(this.currentConfig, options)
+    ) {
+      this.committedSculptSuperseded = true;
+    }
 
     updateHairShaderUniforms(
       this.hairMaterial,
@@ -2561,7 +2687,327 @@ class Mesh2HairPluginRuntime
       return;
     }
 
+    if (options?.inBackground && this.isHairStep) {
+      this.startBackgroundPipelineRun(this.currentConfig, options);
+      return;
+    }
+
     this.executePipelineRun(this.currentConfig, options);
+  }
+
+  /**
+   * Starts a regeneration that advances `BACKGROUND_SLICE_MS` at a time between browser tasks, so
+   * the page keeps repainting and handling input (#4). It replaces any pending one. It prepares
+   * the segmentation, strands, geometry and a bound simulator without changing what is shown; the
+   * last slice commits and applies them exactly as a synchronous run would, followed by the sculpt
+   * operations asked for meanwhile.
+   */
+  private startBackgroundPipelineRun(
+    config: Mesh2HairPipelineConfig,
+    options?: PipelineRunOptions
+  ): void {
+    this.cancelBackgroundPipelineRun();
+    this.resumeRegenerationInHairStep = false;
+    this.dropSculptOperationsForOtherStrands(config, options);
+    const runOptions = this.withSupersededSculptRetrace(options);
+    const run: BackgroundPipelineRun = {
+      steps: this.backgroundRunSteps(config, runOptions),
+      config,
+      retraces: this.regenerationRetraces(config, runOptions),
+      prevStrands: this.pipeline.getStrandCloud(),
+      cancelScheduledSlice: null,
+      lastProgressReportMs: performance.now(),
+    };
+    this.backgroundRun = run;
+    this.callbacks.onStrandGenerationProgress?.(0);
+    run.cancelScheduledSlice = scheduleMacrotask(() =>
+      this.advanceBackgroundPipelineRun(run)
+    );
+  }
+
+  private *backgroundRunSteps(
+    config: Mesh2HairPipelineConfig,
+    options?: PipelineRunOptions
+  ): ProgressSteps<BackgroundRunResult> {
+    const prepared = yield* scaleStepProgress(
+      this.pipeline.prepareStrandsSteps(config, options),
+      0,
+      BACKGROUND_STRANDS_PROGRESS_SHARE
+    );
+    // Freshly traced strands start untouched; kept ones keep their sculpt edits
+    let sculptEdits = prepared.traced ? false : this.hasSculptEdits;
+    let appliedOperations = 0;
+    let simulator: ChaosHairSimulator | null = null;
+    let handedOver = false;
+    try {
+      for (;;) {
+        // Sculpt operations go on the prepared strands before their geometry and binding are built
+        const operations = this.pendingSculptOperations?.operations ?? [];
+        for (; appliedOperations < operations.length; appliedOperations++) {
+          const op = operations[appliedOperations];
+          if (op.reset && !sculptEdits) continue;
+          const restored = yield* scaleStepProgress(
+            this.pipeline.restorePreparedSculptSteps(
+              prepared,
+              op.reset ? null : op.snapshot
+            ),
+            BACKGROUND_STRANDS_PROGRESS_SHARE,
+            0
+          );
+          if (!restored) continue;
+          sculptEdits = !op.reset && op.snapshot !== null;
+        }
+        yield* scaleStepProgress(
+          this.pipeline.buildPreparedGeometrySteps(prepared, config.geometry),
+          BACKGROUND_STRANDS_PROGRESS_SHARE,
+          BACKGROUND_GEOMETRY_PROGRESS_SHARE
+        );
+        simulator?.dispose();
+        simulator = new ChaosHairSimulator();
+        yield* scaleStepProgress(
+          simulator.bindSteps(prepared.strands, prepared.volume),
+          BACKGROUND_STRANDS_PROGRESS_SHARE + BACKGROUND_GEOMETRY_PROGRESS_SHARE,
+          1 - BACKGROUND_STRANDS_PROGRESS_SHARE - BACKGROUND_GEOMETRY_PROGRESS_SHARE
+        );
+        // A sculpt operation asked for meanwhile: apply it and build again
+        if ((this.pendingSculptOperations?.operations.length ?? 0) > appliedOperations) {
+          continue;
+        }
+        simulator.attachGpuSkinning(prepared.hairGeometry!, config.geometry);
+        handedOver = true;
+        return { prepared, simulator, sculptEdits };
+      }
+    } finally {
+      if (!handedOver) {
+        simulator?.dispose();
+        this.pipeline.discardPreparedRun(prepared);
+      }
+    }
+  }
+
+  private advanceBackgroundPipelineRun(run: BackgroundPipelineRun): void {
+    run.cancelScheduledSlice = null;
+    if (this.backgroundRun !== run) return;
+
+    const deadline = performance.now() + BACKGROUND_SLICE_MS;
+    let progress = 0;
+    try {
+      for (;;) {
+        const step = run.steps.next();
+        if (step.done) {
+          this.finishBackgroundPipelineRun(run, step.value);
+          return;
+        }
+        progress = step.value;
+        if (performance.now() >= deadline) break;
+      }
+    } catch (error) {
+      this.failBackgroundPipelineRun(run, error);
+      return;
+    }
+
+    const now = performance.now();
+    if (now - run.lastProgressReportMs >= PROGRESS_REPORT_INTERVAL_MS) {
+      run.lastProgressReportMs = now;
+      this.callbacks.onStrandGenerationProgress?.(progress);
+    }
+    run.cancelScheduledSlice = scheduleMacrotask(() =>
+      this.advanceBackgroundPipelineRun(run)
+    );
+  }
+
+  /**
+   * Finishes a pending background regeneration synchronously and applies it, for exports and
+   * project saves, which must write the strands of the latest config.
+   */
+  private settleBackgroundPipelineRun(): void {
+    const run = this.backgroundRun;
+    if (!run) return;
+    run.cancelScheduledSlice?.();
+    run.cancelScheduledSlice = null;
+    let result: BackgroundRunResult;
+    try {
+      result = runStepsToCompletion(run.steps);
+    } catch (error) {
+      this.failBackgroundPipelineRun(run, error);
+      return;
+    }
+    this.finishBackgroundPipelineRun(run, result);
+  }
+
+  /**
+   * Makes the shown strands those of the current config now, synchronously: finishes a pending
+   * background regeneration, or runs one postponed by leaving the hair steps. For exports and
+   * project saves, which must write the strands of the latest config.
+   */
+  public finishPendingRegeneration(): void {
+    if (this.backgroundRun) {
+      this.settleBackgroundPipelineRun();
+      return;
+    }
+    if (!this.resumeRegenerationInHairStep) return;
+    if (this.pipeline.hasSource() && this.pipeline.getStrandCloud()) {
+      this.runHairPipelineSynchronously(this.currentConfig);
+    } else {
+      this.clearPostponedRegeneration();
+    }
+  }
+
+  /**
+   * Drops a pending background regeneration: its strands are never committed or shown. With
+   * `postpone`, it still counts as pending (progress `0`) until the hair steps restart it.
+   */
+  private cancelBackgroundPipelineRun(options?: { postpone?: boolean }): void {
+    const run = this.backgroundRun;
+    if (!run) return;
+    this.backgroundRun = null;
+    run.cancelScheduledSlice?.();
+    run.cancelScheduledSlice = null;
+    run.steps.return(undefined as unknown as BackgroundRunResult);
+    if (options?.postpone) {
+      this.postponeRegeneration();
+    } else {
+      this.callbacks.onStrandGenerationProgress?.(null);
+    }
+  }
+
+  /** Makes the regeneration of the current config wait for the hair steps (progress `0`). */
+  private postponeRegeneration(): void {
+    if (this.resumeRegenerationInHairStep) return;
+    this.resumeRegenerationInHairStep = true;
+    this.callbacks.onStrandGenerationProgress?.(0);
+  }
+
+  /** Forgets a postponed regeneration and its sculpt operations (the strands they target are gone). */
+  private clearPostponedRegeneration(): void {
+    this.pendingSculptOperations = null;
+    this.committedSculptSuperseded = false;
+    if (!this.resumeRegenerationInHairStep) return;
+    this.resumeRegenerationInHairStep = false;
+    this.callbacks.onStrandGenerationProgress?.(null);
+  }
+
+  /** Whether a regeneration is pending, or postponed until the hair steps are shown again. */
+  private isRegenerationPending(): boolean {
+    return this.backgroundRun !== null || this.resumeRegenerationInHairStep;
+  }
+
+  /** `options`, plus `forceTrace` once the shown sculpted strands are superseded. */
+  private withSupersededSculptRetrace(
+    options?: PipelineRunOptions
+  ): PipelineRunOptions | undefined {
+    return this.committedSculptSuperseded ? { ...options, forceTrace: true } : options;
+  }
+
+  /** Whether a run of `config` traces new strands rather than keeping the shown ones. */
+  private regenerationRetraces(
+    config: Mesh2HairPipelineConfig,
+    options?: PipelineRunOptions
+  ): boolean {
+    return (
+      Boolean(options?.forceTrace || options?.forceSegment) ||
+      !this.pipeline.isStrandCloudCurrent(config)
+    );
+  }
+
+  /**
+   * Whether the strands that the pending or postponed regeneration will show carry sculpt edits,
+   * once the sculpt operations asked for meanwhile are applied.
+   */
+  private pendingResultHasSculptEdits(): boolean {
+    const retraces = this.backgroundRun
+      ? this.backgroundRun.retraces
+      : this.regenerationRetraces(this.currentConfig, this.withSupersededSculptRetrace());
+    let edits = !retraces && this.hasSculptEdits;
+    for (const op of this.pendingSculptOperations?.operations ?? []) {
+      edits = !op.reset && op.snapshot !== null;
+    }
+    return edits;
+  }
+
+  /** Whether the shown strands, or their hair geometry, are not those `config` makes. */
+  private isShownHairStaleFor(config: Mesh2HairPipelineConfig): boolean {
+    return (
+      !this.pipeline.isStrandCloudCurrent(config) ||
+      geometryConfigKey(config.geometry) !== this.shownGeometryKey
+    );
+  }
+
+  /**
+   * While a regeneration is pending or postponed, records a sculpt restore or reset for the
+   * strands it regenerates instead of applying it to the shown ones. Returns whether it did.
+   */
+  private deferSculptOperation(op: SculptOperation): boolean {
+    if (!this.isRegenerationPending()) return false;
+    const config = this.backgroundRun?.config ?? this.currentConfig;
+    if (
+      !this.pendingSculptOperations ||
+      !this.pipeline.tracesSameStrands(this.pendingSculptOperations.config, config)
+    ) {
+      this.pendingSculptOperations = { config, operations: [] };
+    }
+    this.pendingSculptOperations.operations.push(op);
+    return true;
+  }
+
+  /** Drops the pending sculpt operations when `config` traces other strands than theirs. */
+  private dropSculptOperationsForOtherStrands(
+    config: Mesh2HairPipelineConfig,
+    options?: PipelineRunOptions
+  ): void {
+    const pending = this.pendingSculptOperations;
+    if (!pending) return;
+    if (
+      options?.forceTrace ||
+      options?.forceSegment ||
+      !this.pipeline.tracesSameStrands(pending.config, config)
+    ) {
+      this.pendingSculptOperations = null;
+    }
+  }
+
+  private finishBackgroundPipelineRun(
+    run: BackgroundPipelineRun,
+    result: BackgroundRunResult
+  ): void {
+    this.backgroundRun = null;
+    // The run replayed every pending sculpt operation on its strands
+    this.pendingSculptOperations = null;
+    let out: Mesh2HairBuildOutput;
+    try {
+      out = this.pipeline.commitPreparedRun(result.prepared);
+    } catch (error) {
+      result.simulator.dispose();
+      this.callbacks.onStrandGenerationProgress?.(null);
+      if (error instanceof PipelineRunSupersededError) return;
+      throw error;
+    }
+    this.applyPipelineRunOutput(
+      run.config,
+      out,
+      run.prevStrands,
+      result.simulator
+    );
+    if (this.hasSculptEdits !== result.sculptEdits) {
+      this.hasSculptEdits = result.sculptEdits;
+      this.emitCurrentStats();
+    }
+    // Reported once the result is committed and shown
+    this.callbacks.onStrandGenerationProgress?.(null);
+  }
+
+  private failBackgroundPipelineRun(
+    run: BackgroundPipelineRun,
+    error: unknown
+  ): void {
+    if (this.backgroundRun === run) {
+      this.backgroundRun = null;
+      this.pendingSculptOperations = null;
+      this.callbacks.onStrandGenerationProgress?.(null);
+    }
+    // A newer pipeline change already replaced this run's state: nothing to apply
+    if (error instanceof PipelineRunSupersededError) return;
+    throw error;
   }
 
   private resolveActiveChromaDespill(config: Mesh2HairPipelineConfig): number {
@@ -2583,7 +3029,15 @@ class Mesh2HairPluginRuntime
 
   public setWizardStep(step: WizardStepId): void {
     if (this.wizardStep === step) return;
+    const wasHairStep = this.isHairStep;
     this.wizardStep = step;
+
+    // A pending regeneration keeps running between the hair steps, whose display it updates when
+    // done. Leaving them postpones it, and coming back restarts it while the old strands stay
+    // shown; sculpt operations asked for meanwhile are kept for it.
+    if (!this.isHairStep && this.backgroundRun) {
+      this.cancelBackgroundPipelineRun({ postpone: true });
+    }
 
     if (
       this.isHairStep &&
@@ -2592,6 +3046,15 @@ class Mesh2HairPluginRuntime
     ) {
       this.executePipelineRun(this.currentConfig);
       return;
+    }
+
+    if (
+      this.isHairStep &&
+      !wasHairStep &&
+      this.resumeRegenerationInHairStep &&
+      this.pipeline.hasSource()
+    ) {
+      this.startBackgroundPipelineRun(this.currentConfig);
     }
 
     this.applyDisplayVisibilityAndClipping();
@@ -2723,6 +3186,9 @@ class Mesh2HairPluginRuntime
     config: Mesh2HairPipelineConfig,
     options?: PipelineRunOptions
   ): void {
+    // A synchronous run with the current config supersedes any pending background one
+    this.cancelBackgroundPipelineRun();
+
     if (!this.isHairStep) {
       const segOut = this.pipeline.runSegmentation(config.segmentation, {
         forceSegment: options?.forceSegment,
@@ -2730,12 +3196,17 @@ class Mesh2HairPluginRuntime
       this.lastTimings = segOut.timings;
 
       if (!this.pipeline.getStrandCloud()) {
+        // Re-segmenting dropped the strands: the hair steps retrace them on entry anyway
+        this.clearPostponedRegeneration();
         this.hasSculptEdits = false;
         const prevHairGeo = this.hairMesh.geometry;
         if (prevHairGeo && prevHairGeo.getAttribute('position')) {
           this.hairMesh.geometry = new THREE.BufferGeometry();
           prevHairGeo.dispose();
         }
+      } else if (this.isShownHairStaleFor(config)) {
+        // The shown strands or hair geometry no longer match: regenerate them in the hair steps
+        this.postponeRegeneration();
       }
 
       if (this.fullMannequinGeo !== segOut.mannequinGeometry) {
@@ -2767,9 +3238,48 @@ class Mesh2HairPluginRuntime
       return;
     }
 
+    this.runHairPipelineSynchronously(config, options);
+  }
+
+  /**
+   * Runs the hair pipeline synchronously and shows its output, then replays the sculpt operations
+   * that a dropped or postponed regeneration of the same strands still had to apply.
+   */
+  private runHairPipelineSynchronously(
+    config: Mesh2HairPipelineConfig,
+    options?: PipelineRunOptions
+  ): void {
+    this.cancelBackgroundPipelineRun();
+    this.dropSculptOperationsForOtherStrands(config, options);
+    const operations = this.pendingSculptOperations?.operations ?? [];
+    this.pendingSculptOperations = null;
+    const wasPostponed = this.resumeRegenerationInHairStep;
+    this.resumeRegenerationInHairStep = false;
+
     const prevStrandsRef = this.pipeline.getStrandCloud();
-    const out = this.pipeline.run(config, options);
+    const out = this.pipeline.run(config, this.withSupersededSculptRetrace(options));
+    this.applyPipelineRunOutput(config, out, prevStrandsRef);
+    for (const op of operations) {
+      // A reset was recorded in history when it was asked for
+      if (op.reset) this.resetShownSculptEdits(false);
+      else this.applyStrandSculptSnapshot(op.snapshot);
+    }
+    if (wasPostponed) this.callbacks.onStrandGenerationProgress?.(null);
+  }
+
+  /**
+   * Shows the output of a hair-step pipeline run. A background run passes the simulator it has
+   * already bound to `out`; a synchronous run binds the current one here.
+   */
+  private applyPipelineRunOutput(
+    config: Mesh2HairPipelineConfig,
+    out: Mesh2HairBuildOutput,
+    prevStrandsRef: TracedStrandCloud | null,
+    boundSimulator?: ChaosHairSimulator
+  ): void {
     this.lastTimings = out.timings;
+    this.committedSculptSuperseded = false;
+    this.shownGeometryKey = geometryConfigKey(config.geometry);
 
     if (out.strands !== prevStrandsRef) {
       this.hasSculptEdits = false;
@@ -2800,8 +3310,14 @@ class Mesh2HairPluginRuntime
     this.syncReferenceOverlayVisualTransform();
     this.mannequinMesh.position.set(0, 0, 0);
     this.mannequinMesh.quaternion.identity();
-    this.simulator.bind(out.strands, out.volume);
-    this.simulator.attachGpuSkinning(out.hairGeometry, config.geometry);
+    if (boundSimulator) {
+      const previousSimulator = this.simulator;
+      this.simulator = boundSimulator;
+      previousSimulator.dispose();
+    } else {
+      this.simulator.bind(out.strands, out.volume);
+      this.simulator.attachGpuSkinning(out.hairGeometry, config.geometry);
+    }
     this.simulator.restoreRestGpu(this.hairMaterial, this.mannequinMesh);
 
     updateHairShaderUniforms(
@@ -3356,6 +3872,7 @@ class Mesh2HairPluginRuntime
     filterOrIncludeMannequin: boolean | GroomExportFilter = false,
     exportTransform?: Partial<GroomExportTransform> | null
   ): Promise<Blob> {
+    this.finishPendingRegeneration();
     if (!this.pipeline.getStrandCloud() && this.pipeline.hasSource()) {
       this.pipeline.run(this.currentConfig);
     }
@@ -3518,6 +4035,7 @@ class Mesh2HairPluginRuntime
     exportFilter?: GroomExportFilter | readonly number[] | null,
     exportTransform?: Partial<GroomExportTransform> | null
   ): SerializedHairCurveDocument {
+    this.finishPendingRegeneration();
     if (!this.pipeline.getStrandCloud() && this.pipeline.hasSource()) {
       this.pipeline.run(this.currentConfig);
     }
@@ -3539,6 +4057,7 @@ class Mesh2HairPluginRuntime
     exportFilter?: GroomExportFilter | readonly number[] | null,
     exportTransform?: Partial<GroomExportTransform> | null
   ): string {
+    this.finishPendingRegeneration();
     if (!this.pipeline.getStrandCloud() && this.pipeline.hasSource()) {
       this.pipeline.run(this.currentConfig);
     }
@@ -3556,6 +4075,7 @@ class Mesh2HairPluginRuntime
     exportFilter?: GroomExportFilter | readonly number[] | null,
     exportTransform?: Partial<GroomExportTransform> | null
   ): string {
+    this.finishPendingRegeneration();
     return this.pipeline.exportBlenderMetaHumanScript(
       jsonFilename,
       abcFilename,
@@ -3572,6 +4092,7 @@ class Mesh2HairPluginRuntime
     exportTransform?: Partial<GroomExportTransform> | null;
     unfittedLabel?: boolean;
   }): BlenderMetaHumanZipResult {
+    this.finishPendingRegeneration();
     if (!this.pipeline.getStrandCloud() && this.pipeline.hasSource()) {
       this.pipeline.run(this.currentConfig);
     }
@@ -3601,6 +4122,7 @@ class Mesh2HairPluginRuntime
     exportFilter?: GroomExportFilter | readonly number[] | null,
     exportTransform?: Partial<GroomExportTransform> | null
   ): Blob {
+    this.finishPendingRegeneration();
     if (!this.pipeline.getStrandCloud() && this.pipeline.hasSource()) {
       this.pipeline.run(this.currentConfig);
     }
@@ -3672,6 +4194,8 @@ class Mesh2HairPluginRuntime
   }
 
   public dispose(): void {
+    this.cancelBackgroundPipelineRun();
+    this.clearPostponedRegeneration();
     this.pipeline.dispose();
     this.simulator.dispose();
     if (this.faceOnlyMannequinGeo) {
