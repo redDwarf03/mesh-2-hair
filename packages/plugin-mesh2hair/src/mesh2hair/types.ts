@@ -205,8 +205,6 @@ export interface NearestSurfaceQuery {
   cavity: number;
   distSq: number;
   groupId: number;
-  /** Source triangle of the nearest active sample (set by `SegmentedHairVolume.queryNearestSurface`) */
-  triangleIndex?: number;
 }
 
 /**
@@ -397,6 +395,8 @@ export interface SegmentedHairVolume {
     bz: number,
     minAirGap?: number
   ) => boolean;
+  /** Returns true only if (x, y, z) lies in true 6-connected outside open air (`BIT_EXTERIOR_AIR`), false inside watertight 3D hair/plait/cuff/head shells */
+  isExteriorOpenAirPoint?: (x: number, y: number, z: number) => boolean;
   /** Probes local 3D occupied hair thickness inward from (px, py, pz) along unit (inDx, inDy, inDz) before hitting exterior air or skin */
   probeLocalHairThickness?: (
     px: number,

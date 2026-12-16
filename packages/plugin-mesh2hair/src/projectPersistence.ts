@@ -4,11 +4,13 @@ import {
   createDefaultReferenceOverlayAdjustment,
   createGroomExportFilter,
   sanitizeGroomExportTransform,
+  sanitizeHairCardsExportConfig,
   sanitizeReferenceOverlayAdjustment,
   sanitizeUnfittedExportFrame,
   type GroomCoordinateSpace,
   type GroomExportFilter,
   type GroomExportTransform,
+  type HairCardsExportConfig,
   type HairStylePresetId,
   type Mesh2HairPipelineConfig,
   type ReferenceOverlayAdjustment,
@@ -31,6 +33,7 @@ export interface Mesh2HairProjectFileV1 {
   exportSpace: GroomCoordinateSpace;
   exportFilter: GroomExportFilter;
   exportTransform: GroomExportTransform;
+  hairCardsConfig?: HairCardsExportConfig;
   targetImportFrame: TargetImportFrame;
   /** Placement of unfitted exports (absent in older project files: `'metaHumanApprox'`) */
   unfittedExportFrame: UnfittedExportFrame;
@@ -69,6 +72,7 @@ export function createProjectDocumentV1(input: {
   exportSpace: GroomCoordinateSpace;
   exportFilter: GroomExportFilter;
   exportTransform: Partial<GroomExportTransform> | null;
+  hairCardsConfig?: Partial<HairCardsExportConfig> | null;
   targetImportFrame: TargetImportFrame;
   unfittedExportFrame?: UnfittedExportFrame;
   referenceOverlayAdjustment: Partial<ReferenceOverlayAdjustment> | null;
@@ -95,12 +99,17 @@ export function createProjectDocumentV1(input: {
     config: cleanConfig,
     manualOverrides: encodeCompactManualOverrides(input.manualOverrides),
     exportDestination:
-      input.exportDestination === 'blender' ? 'blender' : 'unreal',
+      input.exportDestination === 'blender'
+        ? 'blender'
+        : input.exportDestination === 'hairCards'
+          ? 'hairCards'
+          : 'unreal',
     exportSpace: input.exportSpace,
     exportFilter: { ...input.exportFilter },
     exportTransform: sanitizeGroomExportTransform(
       input.exportTransform ?? createDefaultGroomExportTransform()
     ),
+    hairCardsConfig: sanitizeHairCardsExportConfig(input.hairCardsConfig),
     targetImportFrame: input.targetImportFrame,
     unfittedExportFrame: sanitizeUnfittedExportFrame(input.unfittedExportFrame),
     referenceOverlayAdjustment: sanitizeReferenceOverlayAdjustment(
@@ -198,10 +207,15 @@ export function parseProjectFromJsonString(
     config: cleanConfig,
     manualOverrides,
     exportDestination:
-      raw.exportDestination === 'blender' ? 'blender' : 'unreal',
+      raw.exportDestination === 'blender'
+        ? 'blender'
+        : raw.exportDestination === 'hairCards'
+          ? 'hairCards'
+          : 'unreal',
     exportSpace,
     exportFilter,
     exportTransform: sanitizeGroomExportTransform(raw.exportTransform),
+    hairCardsConfig: sanitizeHairCardsExportConfig(raw.hairCardsConfig),
     targetImportFrame,
     unfittedExportFrame,
     referenceOverlayAdjustment: sanitizeReferenceOverlayAdjustment(

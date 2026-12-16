@@ -629,3 +629,245 @@ export function updateHairPhysicsUniforms(
     );
   }
 }
+
+export interface MaskedHairCardsPreviewMaterialParams {
+  colorAlphaTexture: THREE.DataTexture;
+  flowTexture: THREE.DataTexture;
+  depthTexture: THREE.DataTexture;
+  alphaCutoff: number;
+  doubleSided: boolean;
+}
+
+/**
+ * Creates a real-time WebGPU TSL Anisotropic Hair-Card `THREE.NodeMaterial` directly from the
+ * parsed `.GLB`'s embedded `Color+Alpha`, `Flow`, and `Depth` PNG atlases:
+ * - Enforces exact glTF `alphaMode: "MASK"` cutout (`alpha < alphaCutoff` -> `Discard()` + shadow `alphaTestNode`)
+ * - Decodes per-texel 2D UV fiber tangent from `Flow` PNG into 3D world fiber tangent along the card's TBN frame
+ * - Perturbs card normal across fiber grooves from `Depth` PNG relief
+ * - Evaluates Dual-Shifted Kajiya-Kay / Marschner anisotropic hair lighting with ZERO isotropic plastic environment washout!
+ */
+export function createMaskedHairCardsPreviewMaterial(
+  params: MaskedHairCardsPreviewMaterialParams,
+  shaderConfig: HairShaderConfig,
+  sunDirection?: THREE.Vector3,
+  clippingPlanes: THREE.Plane[] = []
+): StylizedHairMaterial {
+  const initSun =
+    sunDirection && sunDirection.lengthSq() > 1e-8
+      ? sunDirection.clone().normalize()
+      : new THREE.Vector3(0.45, 0.72, 0.52).normalize();
+
+  const uKeyLightDir = uniform(initSun);
+  const uKeyLightColor = uniform(new THREE.Color('#fff4e4'));
+  const uSkyColor = uniform(new THREE.Color('#9ab8e8'));
+  const uGroundColor = uniform(new THREE.Color('#272930'));
+
+  const uNormalTransfer = uniform(shaderConfig.normalTransfer);
+  const uAnisotropy = uniform(shaderConfig.anisotropyStrength);
+  const uSpecSharpness = uniform(shaderConfig.specularSharpness);
+  const uRimTransmission = uniform(shaderConfig.rimTransmission);
+  const uRootAO = uniform(shaderConfig.rootAO);
+  const uStrandVariation = uniform(shaderConfig.strandVariation);
+  const uSaturation = uniform(shaderConfig.colorSaturation);
+  const uFiberDetail = uniform(shaderConfig.fiberMicroDetail);
+  const uChromaDespill = uniform(0.92);
+  const uAlphaCutoff = uniform(params.alphaCutoff);
+
+  const vCardNormal = varyingProperty('vec3', 'vCardWorldNormal');
+  const vCardBitangentU = varyingProperty('vec3', 'vCardWorldBitangentU');
+  const vCardTangentV = varyingProperty('vec3', 'vCardWorldTangentV');
+  const vCardWorldPos = varyingProperty('vec3', 'vCardWorldPos');
+
+  const safeNorm3 = (vNode: TslVec3Input, fallbackNode: TslVec3Input) => {
+    const v = vec3(vNode);
+    const lenSq = dot(v, v);
+    return select(
+      lenSq.greaterThan(1e-8),
+      v.div(sqrt(max(lenSq, float(1e-12)))),
+      vec3(fallbackNode)
+    );
+  };
+
+  const cardPositionNode = Fn(() => {
+    const aTangent4 = attribute('tangent', 'vec4');
+    const localPos = vec3(positionLocal);
+    const worldN = safeNorm3(
+      modelWorldMatrix.mul(vec4(normalLocal, 0.0)).xyz,
+      vec3(0.0, 0.0, 1.0)
+    );
+    // glTF `TANGENT.xyz` points along `+U` (across strip width); `cross(N, U)` points along `+V` (root-to-tip)
+    const rawWorldU = modelWorldMatrix.mul(vec4(aTangent4.xyz, 0.0)).xyz;
+    const orthoU = rawWorldU.sub(worldN.mul(dot(rawWorldU, worldN)));
+    const worldU = safeNorm3(orthoU, vec3(1.0, 0.0, 0.0));
+    const worldV = safeNorm3(
+      cross(worldN, worldU).mul(aTangent4.w),
+      vec3(0.0, -1.0, 0.0)
+    );
+
+    vCardNormal.assign(worldN);
+    vCardBitangentU.assign(worldU);
+    vCardTangentV.assign(worldV);
+    vCardWorldPos.assign(modelWorldMatrix.mul(vec4(localPos, 1.0)).xyz);
+    return localPos;
+  })();
+
+  const cardOpacityNode = Fn(() => {
+    return texture(params.colorAlphaTexture, uv()).w;
+  })();
+
+  const cardColorNode = Fn(() => {
+    const uvCoord = uv();
+    const texCol = texture(params.colorAlphaTexture, uvCoord);
+
+    If(texCol.w.lessThan(uAlphaCutoff), () => {
+      Discard();
+    });
+
+    const texFlow = texture(params.flowTexture, uvCoord);
+    const texDepth = texture(params.depthTexture, uvCoord);
+
+    const baseN = safeNorm3(vCardNormal, vec3(0.0, 0.0, 1.0));
+    const facingN = select(frontFacing, baseN, baseN.negate());
+    const axisU = safeNorm3(vCardBitangentU, vec3(1.0, 0.0, 0.0));
+    const axisV = safeNorm3(vCardTangentV, vec3(0.0, -1.0, 0.0));
+
+    // Reconstruct 3D world fiber tangent from the baked `Flow` PNG (`R = fx`, `G = fy` in UV space)
+    const flowX = texFlow.x.mul(2.0).sub(1.0);
+    const flowY = texFlow.y.mul(2.0).sub(1.0);
+    const T = safeNorm3(axisU.mul(flowX).add(axisV.mul(flowY)), axisV);
+
+    // Cylindrical micro-relief normal perturbation & inter-fiber crevice occlusion from the baked `Depth` PNG
+    const relief = texDepth.x;
+    const grooveTilt = float(0.5).sub(relief).mul(0.38).mul(uFiberDetail);
+    const N = safeNorm3(facingN.add(axisU.mul(grooveTilt)), facingN);
+
+    const V = safeNorm3(
+      cameraPosition.sub(vCardWorldPos),
+      vec3(0.0, 0.0, 1.0)
+    );
+    const L = safeNorm3(uKeyLightDir, vec3(0.0, 1.0, 0.0));
+
+    // Sampled sRGB-decoded linear melanin color + saturation & depth crevice contrast
+    const rawCol = max(vec3(0.003), texCol.xyz);
+    const luma = dot(rawCol, vec3(0.2126, 0.7152, 0.0722));
+    const satAlbedo = max(vec3(0.003), mix(vec3(luma), rawCol, uSaturation));
+    const depthAo = clamp(
+      mix(float(1.0), float(0.72).add(relief.mul(0.34)), uRootAO),
+      0.35,
+      1.06
+    );
+    const albedo = satAlbedo;
+
+    const nDotL = dot(N, L);
+    const wrappedDiff = clamp(nDotL.add(0.42).div(1.42), 0.0, 1.0);
+    const celDiff = smoothstep(0.28, 0.62, wrappedDiff);
+    const diffFactor = mix(
+      wrappedDiff,
+      mix(wrappedDiff, celDiff, 0.35),
+      uNormalTransfer
+    );
+
+    const hemiLight = mix(
+      uGroundColor,
+      uSkyColor,
+      N.y.mul(0.5).add(0.5)
+    ).mul(0.58);
+    const diffuse = albedo
+      .mul(uKeyLightColor.mul(diffFactor).mul(1.1).add(hemiLight))
+      .mul(depthAo);
+
+    // Dual Shifted Kajiya-Kay Anisotropic Hair Specular Streaks (zero flat plastic sheet reflection!)
+    const microShift = relief.sub(0.5).mul(0.16);
+    const tPrimary = safeNorm3(
+      T.add(N.mul(float(-0.14).add(microShift))),
+      T
+    );
+    const tSecondary = safeNorm3(
+      T.add(N.mul(float(0.22).sub(microShift))),
+      T
+    );
+    const H = safeNorm3(L.add(V), T);
+
+    const evalSpec = (shiftedT: TslVec3Input, exponent: TslFloatInput) => {
+      const dotTH = clamp(dot(shiftedT, H), -1.0, 1.0);
+      const sinTH = sqrt(max(float(0.0001), float(1.0).sub(dotTH.mul(dotTH))));
+      const dirAtten = smoothstep(-1.0, 0.0, dotTH);
+      return dirAtten.mul(pow(sinTH, exponent));
+    };
+
+    const specGate = clamp(nDotL.add(0.32), 0.0, 1.0).mul(
+      smoothstep(0.18, 0.72, relief)
+    );
+    const spec1 = evalSpec(tPrimary, max(float(6.0), uSpecSharpness));
+    const spec2 = evalSpec(
+      tSecondary,
+      max(float(14.0), uSpecSharpness.mul(0.5))
+    );
+
+    // Tint highlights richly by melanin albedo so dark brown hair gets warm chestnut sheen, never white plastic!
+    const specColor1 = mix(
+      albedo.mul(2.4).add(vec3(0.16, 0.13, 0.1)),
+      vec3(0.95, 0.9, 0.84),
+      0.18
+    );
+    const specColor2 = albedo.mul(3.0).add(vec3(0.12, 0.07, 0.04));
+    const specular = specColor1
+      .mul(spec1)
+      .mul(0.32)
+      .add(specColor2.mul(spec2).mul(0.42))
+      .mul(uAnisotropy)
+      .mul(specGate)
+      .mul(depthAo);
+
+    // Warm Marschner TT Rim Transmission
+    const fresnel = pow(float(1.0).sub(max(float(0.0), dot(N, V))), 3.4);
+    const backLight = pow(
+      clamp(dot(L.negate(), V).mul(0.5).add(0.5), 0.0, 1.0),
+      2.0
+    );
+    const rimCol = albedo.mul(1.85).add(vec3(0.12, 0.07, 0.035));
+    const rim = rimCol
+      .mul(fresnel)
+      .mul(float(0.28).add(backLight.mul(0.75)))
+      .mul(uRimTransmission)
+      .mul(0.75);
+
+    return vec4(diffuse.add(specular).add(rim), 1.0);
+  })();
+
+  const mat = new THREE.NodeMaterial();
+  mat.name = 'MaskedHairCardsTSLNodeMaterial';
+  mat.side = params.doubleSided ? THREE.DoubleSide : THREE.FrontSide;
+  mat.lights = false;
+  mat.transparent = false;
+  mat.clippingPlanes = clippingPlanes;
+  mat.positionNode = cardPositionNode;
+  mat.colorNode = cardColorNode;
+  mat.opacityNode = cardOpacityNode;
+  mat.alphaTestNode = uAlphaCutoff;
+
+  const fallbackTex = createFallbackGuideDispTexture();
+  const handles: HairTslUniformHandles = {
+    uKeyLightDir,
+    uNormalTransfer,
+    uAnisotropy,
+    uSpecSharpness,
+    uRimTransmission,
+    uRootAO,
+    uStrandVariation,
+    uSaturation,
+    uFiberDetail,
+    uChromaDespill,
+    uPhysicsActive: uniform(0.0),
+    uHeadPivot: uniform(new THREE.Vector3()),
+    uHeadTrans: uniform(new THREE.Vector3()),
+    uHeadQuat: uniform(new THREE.Vector4(0, 0, 0, 1)),
+    uGuideDispTexNode: texture(fallbackTex),
+    uGuideDispTexSize: uniform(new THREE.Vector2(1, 1)),
+    fallbackTex,
+  };
+  mat.userData._hairTslUniforms = handles;
+  mat.userData._fallbackGuideTex = fallbackTex;
+
+  return mat;
+}

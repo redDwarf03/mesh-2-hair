@@ -25,6 +25,12 @@ import {
   serializeStrandCloudToJSON,
 } from './serializers';
 import { buildZipArchive } from './zipBundler';
+import {
+  type HairCardsExportConfig,
+  type HairCardsExportResult,
+  exportHairCardsGlb,
+  resolveHairCardsFilename,
+} from './hairCardsExporter';
 import { extractIntermediateSurface } from './stages/1_surfaceExtractor';
 import { solveSurfaceFlowField } from './stages/2_flowFieldSolver';
 import { segmentHairVolume } from './stages/3_regionSegmenter';
@@ -1076,6 +1082,64 @@ export class Mesh2HairPipeline {
       allowedGroups,
       exportTransform,
     });
+  }
+
+  /**
+   * Clusters final exported strands by lock and flow into tapered V-cambered strips,
+   * bakes `Color+Alpha`, `Alpha`, `Flow`, and `Depth` PNG atlases, and emits a binary
+   * glTF 2.0 `.GLB` (`alphaMode: "MASK"`) preserving 1:1 fitted Target `.GLB` scale.
+   */
+  public exportHairCardsGlbBytes(options: {
+    geoConfig: GeometryBuildConfig;
+    hairCardsConfig?: Partial<HairCardsExportConfig> | null;
+    rawModelName?: string;
+    allowedGroups?: GroomExportFilter | readonly number[] | null;
+    exportTransform?: Partial<GroomExportTransform> | null;
+    targetImportFrame?: TargetImportFrame;
+    unfittedLabel?: boolean;
+  }): HairCardsExportResult {
+    if (!this.strands) {
+      throw new Error(
+        'Mesh2HairPipeline.exportHairCardsGlbBytes() requires at least one pipeline run.'
+      );
+    }
+    const payload = this.buildUnifiedExportPayload(
+      options.geoConfig,
+      options.allowedGroups,
+      options.exportTransform,
+      options.targetImportFrame
+    );
+    if (!payload) {
+      throw new Error(
+        'Mesh2HairPipeline.exportHairCardsGlbBytes() could not build export payload.'
+      );
+    }
+    const modelName = options.rawModelName ?? this.surface?.name ?? 'model';
+    const result = exportHairCardsGlb(this.strands, payload, {
+      sourceName: modelName,
+      config: options.hairCardsConfig,
+      sourceMeshFrame: this.getUnfittedSourceMeshFrame(),
+    });
+    const isUnfitted = options.unfittedLabel ?? this.targetHead === null;
+    const filterObj =
+      options.allowedGroups &&
+      !Array.isArray(options.allowedGroups) &&
+      typeof options.allowedGroups === 'object'
+        ? (options.allowedGroups as GroomExportFilter)
+        : null;
+    const groupTag =
+      filterObj?.preset === 'scalpOnly'
+        ? '-scalp-only'
+        : filterObj?.preset === 'facialOnly'
+          ? '-facial-only'
+          : filterObj?.preset === 'custom'
+            ? '-filtered'
+            : '';
+    const modelStem = modelName.replace(/\.(glb|gltf|obj|fbx|abc)$/i, '');
+    return {
+      ...result,
+      filename: resolveHairCardsFilename(`${modelStem}${groupTag}`, isUnfitted),
+    };
   }
 
   private disposeMannequin(): void {

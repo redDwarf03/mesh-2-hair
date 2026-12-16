@@ -10,6 +10,8 @@ import type {
   GroomPhysicalExportMetrics,
   GroomSculptConfig,
   GroomSculptToolId,
+  HairCardsExportConfig,
+  HairCardsExportMetrics,
   HairRootPoint,
   HeadArchetypeEvidence,
   HairShaderConfig,
@@ -39,7 +41,9 @@ export type WizardStepId =
   | 'export'
   | 'simulation';
 
-export type ExportDestinationId = 'unreal' | 'blender';
+export type ExportDestinationId = 'unreal' | 'blender' | 'hairCards';
+
+export type ExportPreviewMode = 'strands' | 'hairCards';
 
 export type TargetFitStatus =
   | 'unfitted'
@@ -138,12 +142,20 @@ export interface ReferenceHeadSummary {
 
 export interface ExportPreviewConfig {
   enabled: boolean;
+  mode?: ExportPreviewMode;
+  hairCards?: Partial<HairCardsExportConfig>;
   showGuides: boolean;
   showTargetHead?: boolean;
   compareSource?: boolean;
   targetImportFrame?: TargetImportFrame;
   transform: GroomExportTransform;
   filter: GroomExportFilter;
+}
+
+export interface HairCardsGlbDownloadResult {
+  blob: Blob;
+  filename: string;
+  metrics: HairCardsExportMetrics;
 }
 
 export interface BlenderMetaHumanZipResult {
@@ -313,4 +325,15 @@ export interface Mesh2HairPluginController {
     exportFilter?: GroomExportFilter | readonly number[] | null,
     exportTransform?: Partial<GroomExportTransform> | null
   ): Blob;
+  getHairCardsExportMetrics(
+    exportFilter?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null,
+    hairCardsConfig?: Partial<HairCardsExportConfig> | null
+  ): HairCardsExportMetrics | null;
+  exportHairCardsGLB(options?: {
+    hairCardsConfig?: Partial<HairCardsExportConfig> | null;
+    exportFilter?: GroomExportFilter | readonly number[] | null;
+    exportTransform?: Partial<GroomExportTransform> | null;
+    unfittedLabel?: boolean;
+  }): HairCardsGlbDownloadResult;
 }

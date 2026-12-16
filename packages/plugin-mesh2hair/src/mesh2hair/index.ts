@@ -5,6 +5,7 @@ export * from './groomExportContract';
 export * from './serializers';
 export * from './zipBundler';
 export * from './alembicExporter';
+export * from './hairCardsExporter';
 export {
   Mesh2HairPipeline,
   convertMeshToHair,
@@ -34,6 +35,7 @@ export {
   resolveGenerationMethod,
   traceStrandCloud,
 } from './stages/4_strandTracer';
+export { cleanInteriorMeshStrands } from './stages/4b_interiorCleanup';
 export {
   buildFlowGuideLinesGeometry,
   buildHairBufferGeometry,
@@ -42,9 +44,11 @@ export {
   updateHairBufferGeometryFromCloud,
 } from './stages/5_geometryBuilder';
 export {
+  createMaskedHairCardsPreviewMaterial,
   createStylizedHairMaterial,
   updateHairPhysicsUniforms,
   updateHairShaderUniforms,
+  type MaskedHairCardsPreviewMaterialParams,
   type StylizedHairMaterial,
 } from './stages/6_hairShaderMaterial';
 export { ChaosHairSimulator } from './physics/ChaosHairSimulator';

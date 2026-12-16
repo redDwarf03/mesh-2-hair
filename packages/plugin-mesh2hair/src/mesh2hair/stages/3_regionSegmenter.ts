@@ -1357,7 +1357,172 @@ export function segmentHairVolume(
       cuffAnchors.push({ id: i, ...rawCuffs[i] });
     }
 
+    // Reclaim UV-bleed seam rings around detected rigid cuffs: on 4K UV-textured Tripo GLBs,
+    // bilinear/mip mixing between chestnut brown hair (high R, mid G) and cyan cuffs (high G, high B)
+    // yields green-dominant seam texels (`G > max(R, B)`) that get miskeyed as `triangleZoneIds[t] = -1` (mannequin skin)!
+    if (cuffAnchors.length > 0) {
+      for (let t = 0; t < totalTriangles; t++) {
+        if (triangleZoneIds[t] !== -1) continue;
+        if (manualOverrides && manualOverrides[t] !== -1) continue;
+        const s = samples[t];
+        const adjAcc =
+          accVertFlag[triWeldedIndices[t * 3]] +
+          accVertFlag[triWeldedIndices[t * 3 + 1]] +
+          accVertFlag[triWeldedIndices[t * 3 + 2]];
+        let inCuffSeam = false;
+        for (let ci = 0; ci < cuffAnchors.length; ci++) {
+          const cuff = cuffAnchors[ci];
+          const seamPadY = Math.max(0.018, (cuff.maxY - cuff.minY) * 0.65);
+          if (s.py < cuff.minY - seamPadY || s.py > cuff.maxY + seamPadY) {
+            continue;
+          }
+          const rcx = s.px - cuff.center[0];
+          const rcy = s.py - cuff.center[1];
+          const rcz = s.pz - cuff.center[2];
+          const axProj =
+            rcx * cuff.axis[0] + rcy * cuff.axis[1] + rcz * cuff.axis[2];
+          const halfSpan =
+            Math.max(0.01, (cuff.maxY - cuff.minY) * 0.78) + seamPadY;
+          if (Math.abs(axProj) > halfSpan) continue;
+          const radX = rcx - axProj * cuff.axis[0];
+          const radY = rcy - axProj * cuff.axis[1];
+          const radZ = rcz - axProj * cuff.axis[2];
+          const radDist = Math.hypot(radX, radY, radZ);
+          if (
+            radDist <= cuff.outerRadius * 1.48 + 0.014 ||
+            (adjAcc >= 1 && radDist <= cuff.outerRadius * 1.85 + 0.02)
+          ) {
+            inCuffSeam = true;
+            break;
+          }
+        }
+        if (inCuffSeam) {
+          accessoryTriangleMask[t] = 1;
+          triangleZoneIds[t] = -2;
+          activeMask[t] = 0;
+          modifiedAccessory = true;
+        }
+      }
+    }
+
     if (modifiedAccessory) {
+      activeList.length = 0;
+      rawGroupList.length = 0;
+      keyedSkinList = [];
+      zoneCounts.headHair = 0;
+      zoneCounts.mustache = 0;
+      zoneCounts.beard = 0;
+      zoneCounts.stubble = 0;
+      zoneCounts.eyebrows = 0;
+      zoneCounts.excludedSkin = 0;
+      zoneCounts.accessory = 0;
+      for (let t = 0; t < totalTriangles; t++) {
+        if (samples[t].area < 1e-9) continue;
+        const zId = triangleZoneIds[t];
+        if (zId === -2) {
+          zoneCounts.accessory = (zoneCounts.accessory ?? 0) + 1;
+        } else if (zId < 0) {
+          keyedSkinList.push(t);
+          zoneCounts.excludedSkin++;
+        } else {
+          activeList.push(t);
+          rawGroupList.push(zId);
+          if (zId === 0) zoneCounts.headHair++;
+          else if (zId === 1) zoneCounts.mustache++;
+          else if (zId === 2) zoneCounts.beard++;
+          else if (zId === 3) zoneCounts.stubble++;
+          else if (zId === 4) zoneCounts.eyebrows++;
+        }
+      }
+    }
+  }
+
+  // Reclaim tiny isolated chroma-spill islands (`triangleZoneIds[t] === -1`) welded inside posterior/lateral
+  // hair locks (e.g. green bust bounce spill on the inner `+Z` face of a hanging chestnut plait or twin-tail)
+  // so they never act as fake bare-skin colliders inside the hair volume!
+  if (chromaActive && resolvedZones.headHair && keyedSkinList.length > 0) {
+    const WN_SP = weldedPositions.length / 3;
+    const vSkinCnt = new Uint32Array(WN_SP);
+    const vHairTouch = new Uint8Array(WN_SP);
+    let totalSkinArea = 0;
+    for (let t = 0; t < totalTriangles; t++) {
+      const zId = triangleZoneIds[t];
+      if (zId === -1) {
+        totalSkinArea += samples[t].area;
+        vSkinCnt[triWeldedIndices[t * 3]]++;
+        vSkinCnt[triWeldedIndices[t * 3 + 1]]++;
+        vSkinCnt[triWeldedIndices[t * 3 + 2]]++;
+      } else if (zId === 0 || zId === -2) {
+        vHairTouch[triWeldedIndices[t * 3]] = 1;
+        vHairTouch[triWeldedIndices[t * 3 + 1]] = 1;
+        vHairTouch[triWeldedIndices[t * 3 + 2]] = 1;
+      }
+    }
+    const vSkinOff = new Uint32Array(WN_SP + 1);
+    for (let w = 0; w < WN_SP; w++) vSkinOff[w + 1] = vSkinOff[w] + vSkinCnt[w];
+    const vSkinAdj = new Uint32Array(vSkinOff[WN_SP]);
+    vSkinCnt.fill(0);
+    for (let t = 0; t < totalTriangles; t++) {
+      if (triangleZoneIds[t] !== -1) continue;
+      for (let k = 0; k < 3; k++) {
+        const w = triWeldedIndices[t * 3 + k];
+        vSkinAdj[vSkinOff[w] + vSkinCnt[w]++] = t;
+      }
+    }
+
+    const visSkin = new Uint8Array(totalTriangles);
+    const maxSpillIslandArea = Math.min(0.0045, totalSkinArea * 0.014);
+    let reclaimedSpill = false;
+
+    for (let t = 0; t < totalTriangles; t++) {
+      if (triangleZoneIds[t] !== -1 || visSkin[t]) continue;
+      const comp: number[] = [];
+      const q: number[] = [t];
+      visSkin[t] = 1;
+      let compArea = 0;
+      let meanZ = 0;
+      let meanY = 0;
+      let hairBorderVerts = 0;
+      let hasManual = false;
+      while (q.length > 0) {
+        const cur = q.pop()!;
+        comp.push(cur);
+        const sc = samples[cur];
+        compArea += sc.area;
+        meanZ += sc.pz * sc.area;
+        meanY += sc.py * sc.area;
+        if (manualOverrides && manualOverrides[cur] !== -1) hasManual = true;
+        for (let k = 0; k < 3; k++) {
+          const w = triWeldedIndices[cur * 3 + k];
+          if (vHairTouch[w]) hairBorderVerts++;
+          for (let ptr = vSkinOff[w]; ptr < vSkinOff[w + 1]; ptr++) {
+            const nb = vSkinAdj[ptr];
+            if (!visSkin[nb]) {
+              visSkin[nb] = 1;
+              q.push(nb);
+            }
+          }
+        }
+      }
+      if (hasManual || compArea <= 0 || compArea > maxSpillIslandArea) continue;
+      meanZ /= compArea;
+      meanY /= compArea;
+      // Protect exposed ear pinnae & anterior face features; reclaim posterior/hanging-lock spill islands surrounded by hair!
+      const isEarOrFrontFace =
+        meanZ > cranCz - cranRz * 0.12 &&
+        meanY >= chinY - faceUnit * 0.05 &&
+        meanY <= earCy + earRy * 1.45;
+      if (!isEarOrFrontFace && hairBorderVerts >= Math.max(2, comp.length)) {
+        for (let i = 0; i < comp.length; i++) {
+          const ct = comp[i];
+          triangleZoneIds[ct] = 0;
+          activeMask[ct] = 1;
+        }
+        reclaimedSpill = true;
+      }
+    }
+
+    if (reclaimedSpill) {
       activeList.length = 0;
       rawGroupList.length = 0;
       keyedSkinList = [];
@@ -1890,6 +2055,9 @@ export function segmentHairVolume(
     }
     return occGrid[iz * occSlice + iy * occNx + ix];
   };
+
+  const isExteriorOpenAirPoint = (x: number, y: number, z: number): boolean =>
+    (sampleOccAt(x, y, z) & BIT_EXTERIOR_AIR) !== 0;
 
   const defaultMinAirGap = Math.max(occVoxelSize * 1.25, faceUnit * 0.13);
 
@@ -4089,7 +4257,6 @@ export function segmentHairVolume(
     out.cavity = hit.cavity;
     out.distSq = bestDistSq;
     out.groupId = sampleGroupIds[bestActivePos];
-    out.triangleIndex = hitTriIdx;
     return true;
   };
 
@@ -4453,6 +4620,7 @@ export function segmentHairVolume(
     detachedHairMask,
     cuffAnchors,
     isEmptyExteriorAirBetween,
+    isExteriorOpenAirPoint,
     probeLocalHairThickness,
     activeSampleIndices,
     activeTriangleMask: activeMask,

@@ -95,6 +95,7 @@ export interface TranslationCatalog {
     errorExportBlenderObj: string;
     errorExportMetaHuman: string;
     errorExportAlembic: string;
+    errorExportHairCards: string;
     errorLoadTargetGlb: string;
     errorLoadReferenceGlb: string;
     errorLoadProjectJson: string;
@@ -387,8 +388,10 @@ export interface TranslationCatalog {
       destinationLabel: string;
       unrealTitle: string;
       blenderTitle: string;
+      hairCardsTitle: string;
       unrealSubtitle: string;
       blenderSubtitle: string;
+      hairCardsSubtitle: string;
       includeLabel: string;
       scalpHair: string;
       facialHair: string;
@@ -458,6 +461,16 @@ export interface TranslationCatalog {
       downloadBlenderBtn: string;
       downloadBlenderUnfittedBtn: string;
       blenderNextStep: string;
+      hairCardsSectionLabel: string;
+      hairCardsTargetCountLabel: string;
+      hairCardsAtlasSizeLabel: string;
+      hairCardsAlphaCutoffLabel: string;
+      hairCardsStripsUnit: string;
+      hairCardsTrisUnit: string;
+      hairCardsAtlasesNote: string;
+      downloadHairCardsBtn: string;
+      downloadHairCardsUnfittedBtn: string;
+      hairCardsNextStep: string;
     };
     footer: {
       back: string;

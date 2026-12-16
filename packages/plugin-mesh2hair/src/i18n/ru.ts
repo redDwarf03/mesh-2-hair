@@ -97,6 +97,7 @@ export const ru: TranslationCatalog = {
     errorExportBlenderObj: 'Ошибка экспорта Blender OBJ',
     errorExportMetaHuman: 'Ошибка экспорта пакета MetaHuman',
     errorExportAlembic: 'Ошибка экспорта Alembic (.abc)',
+    errorExportHairCards: 'Ошибка экспорта Hair Cards GLB',
     errorLoadTargetGlb: 'Не удалось загрузить целевой GLB головы',
     errorLoadReferenceGlb: 'Не удалось загрузить эталонный GLB головы',
     errorLoadProjectJson: 'Не удалось загрузить файл проекта',
@@ -400,8 +401,11 @@ export const ru: TranslationCatalog = {
       destinationLabel: 'Назначение',
       unrealTitle: 'Unreal Engine',
       blenderTitle: 'Blender',
+      hairCardsTitle: 'Hair Cards',
       unrealSubtitle: 'Alembic Groom для Unreal и MetaHuman',
       blenderSubtitle: 'Редактируемые кривые и скрипт импорта в одном ZIP',
+      hairCardsSubtitle:
+        'Сужающиеся ленты по локонам и PNG-атласы Color/Alpha/Flow/Depth в одном masked .GLB',
       includeLabel: 'Включить',
       scalpHair: 'Волосы головы',
       facialHair: 'Волосы лица',
@@ -482,6 +486,18 @@ export const ru: TranslationCatalog = {
       downloadBlenderUnfittedBtn: 'Скачать Blender .zip (без подгонки)',
       blenderNextStep:
         'Распакуйте оба файла в одну папку. Откройте .py во вкладке Scripting в Blender и нажмите Run Script.',
+      hairCardsSectionLabel: 'Hair Cards (карточки)',
+      hairCardsTargetCountLabel: 'Число лент',
+      hairCardsAtlasSizeLabel: 'Размер атласа',
+      hairCardsAlphaCutoffLabel: 'Порог маски Alpha',
+      hairCardsStripsUnit: 'лент',
+      hairCardsTrisUnit: 'треуг.',
+      hairCardsAtlasesNote:
+        'Встроенные PNG-атласы: Color+Alpha (дилатация краёв 4px), Alpha, Flow, Depth',
+      downloadHairCardsBtn: 'Скачать Hair Cards .glb',
+      downloadHairCardsUnfittedBtn: 'Скачать Hair Cards .glb (без подгонки)',
+      hairCardsNextStep:
+        'Импортируйте .glb в Unreal, Blender или Unity. Маска Color+Alpha уже настроена; PNG-атласы Alpha, Flow и Depth встроены в файл.',
     },
     footer: {
       back: 'Назад',

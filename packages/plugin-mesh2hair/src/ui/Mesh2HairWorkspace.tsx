@@ -42,6 +42,7 @@ import {
   createDefaultReferenceOverlayAdjustment,
   createGroomExportFilter,
   sanitizeGroomExportTransform,
+  sanitizeHairCardsExportConfig,
   sanitizeUnfittedExportFrame,
   sanitizeReferenceOverlayAdjustment,
   type ChaosPhysicsConfig,
@@ -50,6 +51,8 @@ import {
   type GroomExportTransform,
   type GroomSculptConfig,
   type GroomSculptToolId,
+  type HairCardsExportConfig,
+  type HairCardsExportMetrics,
   type HairRootPoint,
   type HairStylePresetId,
   type Mesh2HairPipelineConfig,
@@ -274,6 +277,9 @@ export function Mesh2HairWorkspace({
   );
   const [exportTransform, setExportTransform] = useState<GroomExportTransform>(
     () => createDefaultGroomExportTransform()
+  );
+  const [hairCardsConfig, setHairCardsConfig] = useState<HairCardsExportConfig>(
+    () => sanitizeHairCardsExportConfig()
   );
   const [exportPreviewEnabled, setExportPreviewEnabled] = useState(true);
   const [exportPreviewShowGuides, setExportPreviewShowGuides] = useState(true);
@@ -506,6 +512,9 @@ export function Mesh2HairWorkspace({
         setExportSpace(proj.exportSpace);
         setExportFilter(proj.exportFilter);
         setExportTransform(proj.exportTransform);
+        setHairCardsConfig(
+          sanitizeHairCardsExportConfig(proj.hairCardsConfig)
+        );
         setTargetImportFrame(proj.targetImportFrame);
         hairApi.setTargetImportFrame(proj.targetImportFrame);
         const restoredUnfittedFrame = sanitizeUnfittedExportFrame(
@@ -1760,6 +1769,7 @@ export function Mesh2HairWorkspace({
       exportSpace,
       exportFilter,
       exportTransform,
+      hairCardsConfig,
       targetImportFrame,
       unfittedExportFrame,
       referenceOverlayAdjustment,
@@ -1778,6 +1788,7 @@ export function Mesh2HairWorkspace({
     exportSpace,
     exportTransform,
     getCleanBaseName,
+    hairCardsConfig,
     referenceOverlayAdjustment,
     stats?.modelName,
     targetImportFrame,
@@ -1812,6 +1823,9 @@ export function Mesh2HairWorkspace({
         setExportSpace(proj.exportSpace);
         setExportFilter(proj.exportFilter);
         setExportTransform(proj.exportTransform);
+        setHairCardsConfig(
+          sanitizeHairCardsExportConfig(proj.hairCardsConfig)
+        );
         setTargetImportFrame(proj.targetImportFrame);
         hairApi.setTargetImportFrame(proj.targetImportFrame);
         const restoredUnfittedFrame = sanitizeUnfittedExportFrame(
@@ -1968,21 +1982,33 @@ export function Mesh2HairWorkspace({
     engineRef.current?.frameModel();
   }, [exportPreviewEnabled, handleToggleExportPreview, stats, wizardStep]);
 
+  const handleChangeHairCardsConfig = useCallback(
+    (patch: Partial<HairCardsExportConfig>) => {
+      setHairCardsConfig((prev) =>
+        sanitizeHairCardsExportConfig({ ...prev, ...patch })
+      );
+    },
+    []
+  );
+
   useEffect(() => {
     pluginRef.current?.setExportPreview({
       enabled:
         (wizardStep === 'export' || wizardStep === 'simulation') &&
         exportPreviewEnabled &&
         Boolean(stats),
+      mode: exportDestination === 'hairCards' ? 'hairCards' : 'strands',
       showGuides: exportPreviewShowGuides,
       showTargetHead: exportPreviewShowTargetHead,
       compareSource: wizardStep === 'export' && exportCompareSource,
       targetImportFrame,
       transform: exportTransform,
       filter: exportFilter,
+      hairCards: hairCardsConfig,
     });
   }, [
     wizardStep,
+    exportDestination,
     exportPreviewEnabled,
     exportPreviewShowGuides,
     exportPreviewShowTargetHead,
@@ -1990,6 +2016,7 @@ export function Mesh2HairWorkspace({
     targetImportFrame,
     exportTransform,
     exportFilter,
+    hairCardsConfig,
     targetHeadSummary,
     stats,
   ]);
@@ -2011,6 +2038,7 @@ export function Mesh2HairWorkspace({
         exportSpace,
         exportFilter,
         exportTransform,
+        hairCardsConfig,
         targetImportFrame,
         unfittedExportFrame,
         referenceOverlayAdjustment,
@@ -2032,6 +2060,7 @@ export function Mesh2HairWorkspace({
     exportFilter,
     exportSpace,
     exportTransform,
+    hairCardsConfig,
     referenceHeadSummary,
     referenceOverlayAdjustment,
     stats,
@@ -2070,6 +2099,34 @@ export function Mesh2HairWorkspace({
       stats,
       exportFilter,
       exportTransform,
+      referenceHeadSummary,
+      referenceOverlayAdjustment,
+      topologyCompatibility,
+      targetHeadSummary,
+      targetImportFrame,
+      unfittedExportFrame,
+      config.geometry.strandWidth,
+      config.geometry.facialStrandWidth,
+      config.geometry.physicalFiberDiameterMm,
+      config.geometry.tipTaperPower,
+    ]
+  );
+
+  const hairCardsMetrics = useMemo<HairCardsExportMetrics | null>(
+    () =>
+      stats && exportDestination === 'hairCards'
+        ? pluginRef.current?.getHairCardsExportMetrics(
+            exportFilter,
+            exportTransform,
+            hairCardsConfig
+          ) ?? null
+        : null,
+    [
+      stats,
+      exportDestination,
+      exportFilter,
+      exportTransform,
+      hairCardsConfig,
       referenceHeadSummary,
       referenceOverlayAdjustment,
       topologyCompatibility,
@@ -2298,6 +2355,30 @@ export function Mesh2HairWorkspace({
     exportTransform,
     locale,
     t.app.errorExportMetaHuman,
+    targetHeadSummary,
+  ]);
+
+  const handleExportHairCardsGLB = useCallback(() => {
+    const hairApi = pluginRef.current;
+    if (!hairApi) return;
+    try {
+      const result = hairApi.exportHairCardsGLB({
+        hairCardsConfig,
+        exportFilter,
+        exportTransform,
+        unfittedLabel: targetHeadSummary === null,
+      });
+      triggerBlobDownload(result.blob, result.filename);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : t.app.errorExportHairCards
+      );
+    }
+  }, [
+    exportFilter,
+    exportTransform,
+    hairCardsConfig,
+    t.app.errorExportHairCards,
     targetHeadSummary,
   ]);
 
@@ -3367,8 +3448,12 @@ export function Mesh2HairWorkspace({
       targetImportFrame={targetImportFrame}
       unfittedExportFrame={unfittedExportFrame}
       physicalExportMetrics={physicalExportMetrics}
+      hairCardsConfig={hairCardsConfig}
+      hairCardsMetrics={hairCardsMetrics}
+      onChangeHairCardsConfig={handleChangeHairCardsConfig}
       onExportAlembic={handleExportAlembic}
       onExportMetaHumanBundle={handleExportMetaHumanBundle}
+      onExportHairCardsGLB={handleExportHairCardsGLB}
       onExportBlenderOBJ={handleExportBlenderOBJ}
       onExportCurvesJSON={handleExportCurvesJSON}
       onExportGLB={handleExportGLB}

@@ -24,12 +24,15 @@ import {
   createDefaultGroomExportTransform,
   createDefaultGroomSculptConfig,
   createGroomExportFilter,
+  createMaskedHairCardsPreviewMaterial,
   createStylizedHairMaterial,
   isIdentityGroomExportTransform,
   mapReferencePointToSourceSpace,
+  parseHairCardsGlbToThreeGroup,
   resolveExportGroupIdList,
   resolveGenerationMethod,
   sanitizeGroomExportTransform,
+  sanitizeHairCardsExportConfig,
   sanitizeReferenceOverlayAdjustment,
   updateHairBufferGeometryFromCloud,
   updateHairShaderUniforms,
@@ -41,9 +44,13 @@ import {
   type GroomExportTransform,
   type GroomPhysicalExportMetrics,
   type GroomSculptConfig,
+  type HairCardsExportConfig,
+  type HairCardsExportMetrics,
+  type HairCardsExportResult,
   type HairRootPoint,
   type HairShaderConfig,
   type Mesh2HairPipelineConfig,
+  type ParsedHairCardsThreePreview,
   type PipelineRunOptions,
   type ReferenceOverlayAdjustment,
   type ReferenceToSourceAlignment,
@@ -60,6 +67,7 @@ import {
 import type {
   BlenderMetaHumanZipResult,
   ExportPreviewConfig,
+  HairCardsGlbDownloadResult,
   HairViewportSettings,
   Mesh2HairPluginCallbacks,
   Mesh2HairPluginController,
@@ -317,6 +325,8 @@ class Mesh2HairPluginRuntime
   private sculptConfig: GroomSculptConfig = createDefaultGroomSculptConfig();
   private exportPreview: ExportPreviewConfig = {
     enabled: false,
+    mode: 'strands',
+    hairCards: sanitizeHairCardsExportConfig(),
     showGuides: true,
     showTargetHead: true,
     compareSource: false,
@@ -324,6 +334,13 @@ class Mesh2HairPluginRuntime
     filter: createGroomExportFilter('allHair'),
   };
   private exportPreviewGeoKey = '';
+  private exportPreviewCardsKey = '';
+  private activeHairCardsPreview: ParsedHairCardsThreePreview | null = null;
+  private lastSunDirection = new THREE.Vector3(0.45, 0.72, 0.52).normalize();
+  private cachedHairCardsBuild: {
+    key: string;
+    result: HairCardsExportResult;
+  } | null = null;
   private exportPreviewStrandsVersion = 0;
   private wizardStep: WizardStepId = 'model';
 
@@ -805,11 +822,15 @@ class Mesh2HairPluginRuntime
   }
 
   public onSunDirectionChange(sunDir: THREE.Vector3): void {
+    if (sunDir.lengthSq() > 1e-8) {
+      this.lastSunDirection.copy(sunDir).normalize();
+    }
     updateHairShaderUniforms(
       this.hairMaterial,
       this.currentConfig.shader,
       sunDir
     );
+    this.syncActiveHairCardsShaderUniforms(this.currentConfig.shader, sunDir);
   }
 
   public onManipModeChange(mode: ManipMode): boolean {
@@ -2336,6 +2357,10 @@ class Mesh2HairPluginRuntime
     }
     this.exportPreview = {
       enabled: Boolean(config.enabled),
+      mode: config.mode === 'hairCards' ? 'hairCards' : 'strands',
+      hairCards: sanitizeHairCardsExportConfig(
+        config.hairCards ?? this.exportPreview.hairCards
+      ),
       showGuides: Boolean(config.showGuides),
       showTargetHead: config.showTargetHead ?? true,
       compareSource: Boolean(config.compareSource),
@@ -2392,6 +2417,94 @@ class Mesh2HairPluginRuntime
     }
   }
 
+  private disposeActiveHairCardsPreview(): void {
+    if (!this.activeHairCardsPreview) return;
+    if (this.activeHairCardsPreview.group.parent === this.exportPreviewGroup) {
+      this.exportPreviewGroup.remove(this.activeHairCardsPreview.group);
+    }
+    this.activeHairCardsPreview.dispose();
+    this.activeHairCardsPreview = null;
+  }
+
+  private ensureHairCardsBuild(
+    exportFilter?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null,
+    hairCardsConfig?: Partial<HairCardsExportConfig> | null,
+    unfittedLabel?: boolean
+  ): HairCardsExportResult | null {
+    const strands = this.pipeline.getStrandCloud();
+    if (!strands) return null;
+    const activeFilter = exportFilter ?? this.exportPreview.filter;
+    const groupList = resolveExportGroupIdList(activeFilter);
+    if (groupList.length === 0) return null;
+
+    const cleanTransform = sanitizeGroomExportTransform(
+      exportTransform ?? this.exportPreview.transform
+    );
+    const cleanCardsCfg = sanitizeHairCardsExportConfig(
+      hairCardsConfig ?? this.exportPreview.hairCards
+    );
+    const geoCfg = this.currentConfig.geometry;
+    const isUnfitted = unfittedLabel ?? this.pipeline.getTargetHead() === null;
+    const buildKey = [
+      this.exportPreviewStrandsVersion,
+      this.targetHeadVersion,
+      this.referenceHeadVersion,
+      this.pipeline.getTargetImportFrame(),
+      this.pipeline.getUnfittedExportFrame(),
+      isUnfitted ? 'unfit' : 'fit',
+      groupList.join(','),
+      geoCfg.strandWidth.toFixed(6),
+      (geoCfg.facialStrandWidth ?? 0.0042).toFixed(6),
+      (geoCfg.physicalFiberDiameterMm ?? 0.1).toFixed(5),
+      (geoCfg.tipTaperPower ?? 0.68).toFixed(4),
+      cleanTransform.scale.toFixed(5),
+      cleanTransform.offsetXCm.toFixed(4),
+      cleanTransform.offsetYCm.toFixed(4),
+      cleanTransform.offsetZCm.toFixed(4),
+      cleanCardsCfg.targetCardCount,
+      cleanCardsCfg.atlasSize,
+      cleanCardsCfg.lengthSegments,
+      cleanCardsCfg.crossSegments,
+      cleanCardsCfg.alphaCutoff.toFixed(4),
+      cleanCardsCfg.widthScale.toFixed(4),
+    ].join('|');
+
+    if (this.cachedHairCardsBuild && this.cachedHairCardsBuild.key === buildKey) {
+      return this.cachedHairCardsBuild.result;
+    }
+
+    const built = this.pipeline.exportHairCardsGlbBytes({
+      geoConfig: this.currentConfig.geometry,
+      hairCardsConfig: cleanCardsCfg,
+      allowedGroups: activeFilter,
+      exportTransform: cleanTransform,
+      unfittedLabel: isUnfitted,
+    });
+    this.cachedHairCardsBuild = { key: buildKey, result: built };
+    return built;
+  }
+
+  public getHairCardsExportMetrics(
+    exportFilter?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null,
+    hairCardsConfig?: Partial<HairCardsExportConfig> | null
+  ): HairCardsExportMetrics | null {
+    try {
+      const built = this.ensureHairCardsBuild(
+        exportFilter,
+        exportTransform,
+        hairCardsConfig
+      );
+      return built?.metrics ?? null;
+    } catch (err) {
+      if (err instanceof TargetTopologyMismatchError) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
   private syncExportPreviewGeometryAndTransform(): void {
     const strands = this.pipeline.getStrandCloud();
     const volume = this.pipeline.getVolume();
@@ -2401,96 +2514,175 @@ class Mesh2HairPluginRuntime
       return;
     }
 
+    if (this.exportPreviewGeoKey === '') {
+      this.exportPreviewCardsKey = '';
+      this.cachedHairCardsBuild = null;
+    }
+
+    const isHairCardsMode = this.exportPreview.mode === 'hairCards';
     const groupKey = resolveExportGroupIdList(this.exportPreview.filter).join(
       ','
     );
     const geoCfg = this.currentConfig.geometry;
     const tform = sanitizeGroomExportTransform(this.exportPreview.transform);
-    const nextGeoKey = [
-      this.exportPreviewStrandsVersion,
-      this.targetHeadVersion,
-      this.referenceHeadVersion,
-      this.pipeline.getTargetImportFrame(),
-      this.pipeline.getUnfittedExportFrame(),
-      groupKey,
-      geoCfg.strandWidth.toFixed(6),
-      (geoCfg.facialStrandWidth ?? 0.0042).toFixed(6),
-      (geoCfg.physicalFiberDiameterMm ?? 0.1).toFixed(5),
-      (geoCfg.tipTaperPower ?? 0.68).toFixed(4),
-      tform.scale.toFixed(5),
-      tform.offsetXCm.toFixed(4),
-      tform.offsetYCm.toFixed(4),
-      tform.offsetZCm.toFixed(4),
-    ].join('|');
 
-    if (nextGeoKey !== this.exportPreviewGeoKey) {
-      this.exportPreviewGeoKey = nextGeoKey;
-
-      let built: ReturnType<
-        Mesh2HairPipeline['buildPhysicalExportPreviewGeometries']
-      > = null;
+    if (isHairCardsMode) {
+      let cardsBuilt: HairCardsExportResult | null = null;
       try {
-        built = this.pipeline.buildPhysicalExportPreviewGeometries(
-          this.currentConfig.geometry,
+        cardsBuilt = this.ensureHairCardsBuild(
           this.exportPreview.filter,
-          tform
+          tform,
+          this.exportPreview.hairCards
         );
       } catch (err) {
         if (!(err instanceof TargetTopologyMismatchError)) {
           throw err;
         }
-        built = null;
+        cardsBuilt = null;
       }
 
-      const prevHairGeo = this.exportPreviewHairMesh.geometry;
-      this.exportPreviewHairMesh.geometry =
-        built?.hairGeometry ?? new THREE.BufferGeometry();
-      const nextHairPos =
-        this.exportPreviewHairMesh.geometry.getAttribute('position');
-      if (nextHairPos && nextHairPos.count > 0) {
-        this.exportPreviewHairMesh.geometry.computeBoundingBox();
+      const nextCardsKey = cardsBuilt
+        ? (this.cachedHairCardsBuild?.key ?? 'cards')
+        : `empty|${groupKey}|${this.targetHeadVersion}|${this.referenceHeadVersion}`;
+
+      if (nextCardsKey !== this.exportPreviewCardsKey) {
+        this.exportPreviewCardsKey = nextCardsKey;
+        // Keep exportPreviewGeoKey non-empty so subsequent renders reuse cached cards preview
+        if (this.exportPreviewGeoKey === '') {
+          this.exportPreviewGeoKey = '__cards_only__';
+        }
+        this.disposeActiveHairCardsPreview();
+
+        if (cardsBuilt && cardsBuilt.metrics.cardCount > 0) {
+          const isSoftware = this.ctx.isSoftwareRasterizer();
+          this.activeHairCardsPreview = parseHairCardsGlbToThreeGroup(
+            cardsBuilt.glbBytes,
+            {
+              applyPreviewTransform: true,
+              castShadow: !isSoftware,
+              createMaterial: (p) =>
+                createMaskedHairCardsPreviewMaterial(
+                  p,
+                  this.currentConfig.shader,
+                  this.lastSunDirection
+                ),
+            }
+          );
+          this.exportPreviewGroup.add(this.activeHairCardsPreview.group);
+        }
+
+        const prevAxesGeo = this.exportPreviewAxesLines.geometry;
+        if (!targetHead) {
+          const xf = createCoordinateTransformer(
+            'ue5MetaHumanCentimeters',
+            volume,
+            tform,
+            {
+              sourceMeshFrame: this.pipeline.getUnfittedSourceMeshFrame(),
+              importFrame: this.pipeline.getTargetImportFrame(),
+            }
+          );
+          this.exportPreviewAxesLines.geometry = buildUE5PivotTriadGeometry(
+            xf.pivotThree,
+            xf.baseCmPerNormalizedUnit,
+            xf.sourceImportFrame
+          );
+        } else {
+          this.exportPreviewAxesLines.geometry = new THREE.BufferGeometry();
+        }
+        prevAxesGeo.dispose();
       }
-      prevHairGeo.dispose();
+    } else {
+      const nextGeoKey = [
+        this.exportPreviewStrandsVersion,
+        this.targetHeadVersion,
+        this.referenceHeadVersion,
+        this.pipeline.getTargetImportFrame(),
+        this.pipeline.getUnfittedExportFrame(),
+        groupKey,
+        geoCfg.strandWidth.toFixed(6),
+        (geoCfg.facialStrandWidth ?? 0.0042).toFixed(6),
+        (geoCfg.physicalFiberDiameterMm ?? 0.1).toFixed(5),
+        (geoCfg.tipTaperPower ?? 0.68).toFixed(4),
+        tform.scale.toFixed(5),
+        tform.offsetXCm.toFixed(4),
+        tform.offsetYCm.toFixed(4),
+        tform.offsetZCm.toFixed(4),
+      ].join('|');
 
-      const prevGuidesGeo = this.exportPreviewGuidesLines.geometry;
-      this.exportPreviewGuidesLines.geometry =
-        built?.guidesGeometry ?? new THREE.BufferGeometry();
-      prevGuidesGeo.dispose();
+      if (nextGeoKey !== this.exportPreviewGeoKey) {
+        this.exportPreviewGeoKey = nextGeoKey;
 
-      const prevAxesGeo = this.exportPreviewAxesLines.geometry;
-      if (!targetHead) {
-        const xf = createCoordinateTransformer(
-          'ue5MetaHumanCentimeters',
-          volume,
-          tform,
-          {
-            sourceMeshFrame: this.pipeline.getUnfittedSourceMeshFrame(),
-            importFrame: this.pipeline.getTargetImportFrame(),
+        let built: ReturnType<
+          Mesh2HairPipeline['buildPhysicalExportPreviewGeometries']
+        > = null;
+        try {
+          built = this.pipeline.buildPhysicalExportPreviewGeometries(
+            this.currentConfig.geometry,
+            this.exportPreview.filter,
+            tform
+          );
+        } catch (err) {
+          if (!(err instanceof TargetTopologyMismatchError)) {
+            throw err;
           }
-        );
-        this.exportPreviewAxesLines.geometry = buildUE5PivotTriadGeometry(
-          xf.pivotThree,
-          xf.baseCmPerNormalizedUnit,
-          xf.sourceImportFrame
-        );
-      } else {
-        this.exportPreviewAxesLines.geometry = new THREE.BufferGeometry();
+          built = null;
+        }
+
+        const prevHairGeo = this.exportPreviewHairMesh.geometry;
+        this.exportPreviewHairMesh.geometry =
+          built?.hairGeometry ?? new THREE.BufferGeometry();
+        const nextHairPos =
+          this.exportPreviewHairMesh.geometry.getAttribute('position');
+        if (nextHairPos && nextHairPos.count > 0) {
+          this.exportPreviewHairMesh.geometry.computeBoundingBox();
+        }
+        prevHairGeo.dispose();
+
+        const prevGuidesGeo = this.exportPreviewGuidesLines.geometry;
+        this.exportPreviewGuidesLines.geometry =
+          built?.guidesGeometry ?? new THREE.BufferGeometry();
+        prevGuidesGeo.dispose();
+
+        const prevAxesGeo = this.exportPreviewAxesLines.geometry;
+        if (!targetHead) {
+          const xf = createCoordinateTransformer(
+            'ue5MetaHumanCentimeters',
+            volume,
+            tform,
+            {
+              sourceMeshFrame: this.pipeline.getUnfittedSourceMeshFrame(),
+              importFrame: this.pipeline.getTargetImportFrame(),
+            }
+          );
+          this.exportPreviewAxesLines.geometry = buildUE5PivotTriadGeometry(
+            xf.pivotThree,
+            xf.baseCmPerNormalizedUnit,
+            xf.sourceImportFrame
+          );
+        } else {
+          this.exportPreviewAxesLines.geometry = new THREE.BufferGeometry();
+        }
+        prevAxesGeo.dispose();
       }
-      prevAxesGeo.dispose();
     }
 
     this.syncSourceCompareTransform();
 
-    // Physical preview geometry already has exact preview/native-target coordinates baked in
+    // Physical preview geometry (or parsed masked Hair Cards .GLB) already has exact preview/native-target coordinates
     const comparingSource =
       Boolean(this.exportPreview.compareSource) &&
       this.sourceCompareContainer.children.length > 0;
     this.exportPreviewGroup.scale.setScalar(1);
     this.exportPreviewGroup.position.set(0, 0, 0);
     this.sourceCompareContainer.visible = comparingSource;
-    this.exportPreviewHairMesh.visible = !comparingSource;
+    this.exportPreviewHairMesh.visible = !comparingSource && !isHairCardsMode;
+    if (this.activeHairCardsPreview) {
+      this.activeHairCardsPreview.group.visible =
+        !comparingSource && isHairCardsMode;
+    }
     this.exportPreviewGuidesLines.visible =
-      !comparingSource && this.exportPreview.showGuides;
+      !comparingSource && !isHairCardsMode && this.exportPreview.showGuides;
     this.exportPreviewAxesLines.visible =
       !comparingSource &&
       !targetHead &&
@@ -2589,6 +2781,7 @@ class Mesh2HairPluginRuntime
       undefined,
       this.resolveActiveChromaDespill(this.currentConfig)
     );
+    this.syncActiveHairCardsShaderUniforms(this.currentConfig.shader);
 
     if (!this.pipeline.hasSource()) {
       this.ctx.requestRender();
@@ -2596,6 +2789,16 @@ class Mesh2HairPluginRuntime
     }
 
     this.executePipelineRun(this.currentConfig, options);
+  }
+
+  private syncActiveHairCardsShaderUniforms(
+    shaderConfig: HairShaderConfig,
+    sunDir?: THREE.Vector3
+  ): void {
+    const cardsMat = this.activeHairCardsPreview?.mesh.material;
+    if (cardsMat && cardsMat instanceof THREE.NodeMaterial) {
+      updateHairShaderUniforms(cardsMat, shaderConfig, sunDir);
+    }
   }
 
   private resolveActiveChromaDespill(config: Mesh2HairPipelineConfig): number {
@@ -2612,6 +2815,7 @@ class Mesh2HairPluginRuntime
   public updateShaderOnly(shaderConfig: HairShaderConfig): void {
     this.currentConfig.shader = { ...shaderConfig };
     updateHairShaderUniforms(this.hairMaterial, shaderConfig);
+    this.syncActiveHairCardsShaderUniforms(shaderConfig);
     this.ctx.requestRender();
   }
 
@@ -2792,6 +2996,7 @@ class Mesh2HairPluginRuntime
         undefined,
         this.resolveActiveChromaDespill(config)
       );
+      this.syncActiveHairCardsShaderUniforms(config.shader);
       this.syncRootAndOverlayVisuals(segOut.volume);
       this.refreshReferenceSummaryFromPipeline();
       this.syncReferenceOverlayVisualTransform();
@@ -2845,6 +3050,7 @@ class Mesh2HairPluginRuntime
       undefined,
       this.resolveActiveChromaDespill(config)
     );
+    this.syncActiveHairCardsShaderUniforms(config.shader);
     this.syncRootAndOverlayVisuals(out.volume);
 
     if (this.physicsConfig.enabled && this.physicsConfig.showColliders) {
@@ -2977,15 +3183,35 @@ class Mesh2HairPluginRuntime
     _focusLocalBox.makeEmpty();
 
     const targetHead = this.pipeline.getTargetHead();
-    const hairGeo = this.exportPreviewHairMesh.geometry;
-    const hairPos = hairGeo.getAttribute('position');
-    const hasHair = Boolean(hairPos && hairPos.count > 0);
-    if (hasHair) {
-      if (!hairGeo.boundingBox) {
-        hairGeo.computeBoundingBox();
+    if (
+      this.exportPreview.mode === 'hairCards' &&
+      this.activeHairCardsPreview
+    ) {
+      const cardGeo = this.activeHairCardsPreview.mesh.geometry;
+      const cardPos = cardGeo.getAttribute('position');
+      if (cardPos && cardPos.count > 0) {
+        if (!cardGeo.boundingBox) {
+          cardGeo.computeBoundingBox();
+        }
+        if (cardGeo.boundingBox && !cardGeo.boundingBox.isEmpty()) {
+          this.activeHairCardsPreview.group.updateMatrix();
+          _focusScratchBox
+            .copy(cardGeo.boundingBox)
+            .applyMatrix4(this.activeHairCardsPreview.group.matrix);
+          _focusLocalBox.union(_focusScratchBox);
+        }
       }
-      if (hairGeo.boundingBox && !hairGeo.boundingBox.isEmpty()) {
-        _focusLocalBox.union(hairGeo.boundingBox);
+    } else {
+      const hairGeo = this.exportPreviewHairMesh.geometry;
+      const hairPos = hairGeo.getAttribute('position');
+      const hasHair = Boolean(hairPos && hairPos.count > 0);
+      if (hasHair) {
+        if (!hairGeo.boundingBox) {
+          hairGeo.computeBoundingBox();
+        }
+        if (hairGeo.boundingBox && !hairGeo.boundingBox.isEmpty()) {
+          _focusLocalBox.union(hairGeo.boundingBox);
+        }
       }
     }
 
@@ -3074,7 +3300,13 @@ class Mesh2HairPluginRuntime
     if (wantNativeTargetFraming && targetHead) {
       const hairPos =
         this.exportPreviewHairMesh.geometry.getAttribute('position');
-      const hasHairGeo = Boolean(hairPos && hairPos.count > 0);
+      const hasHairGeo =
+        this.exportPreview.mode === 'hairCards'
+          ? Boolean(
+              this.activeHairCardsPreview &&
+                this.activeHairCardsPreview.inspection.positions.length > 0
+            )
+          : Boolean(hairPos && hairPos.count > 0);
       const needsReframe =
         !this.isNativeTargetFramingActive ||
         this.framedTargetHeadVersion !== this.targetHeadVersion ||
@@ -3655,6 +3887,35 @@ class Mesh2HairPluginRuntime
     );
   }
 
+  public exportHairCardsGLB(options?: {
+    hairCardsConfig?: Partial<HairCardsExportConfig> | null;
+    exportFilter?: GroomExportFilter | readonly number[] | null;
+    exportTransform?: Partial<GroomExportTransform> | null;
+    unfittedLabel?: boolean;
+  }): HairCardsGlbDownloadResult {
+    if (!this.pipeline.getStrandCloud() && this.pipeline.hasSource()) {
+      this.pipeline.run(this.currentConfig);
+    }
+    const built = this.ensureHairCardsBuild(
+      options?.exportFilter,
+      options?.exportTransform,
+      options?.hairCardsConfig,
+      options?.unfittedLabel
+    );
+    if (!built || built.metrics.cardCount === 0) {
+      throw new Error(
+        'No active hair strands match the selected Hair Cards export filter.'
+      );
+    }
+    return {
+      blob: new Blob([built.glbBytes as BlobPart], {
+        type: 'model/gltf-binary',
+      }),
+      filename: built.filename,
+      metrics: built.metrics,
+    };
+  }
+
   private clearTargetHeadContainer(): void {
     while (this.targetHeadPreviewContainer.children.length > 0) {
       const child = this.targetHeadPreviewContainer.children[0];
@@ -3722,6 +3983,8 @@ class Mesh2HairPluginRuntime
       this.keyedPreviewGeo = null;
     }
     this.hairMesh.geometry.dispose();
+    this.disposeActiveHairCardsPreview();
+    this.cachedHairCardsBuild = null;
     this.exportPreviewHairMesh.geometry.dispose();
     this.exportPreviewHairMaterial.dispose();
     this.exportPreviewGuidesLines.geometry.dispose();

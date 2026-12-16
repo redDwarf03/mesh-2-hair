@@ -96,6 +96,7 @@ export const en: TranslationCatalog = {
     errorExportBlenderObj: 'Blender OBJ export failed',
     errorExportMetaHuman: 'MetaHuman bundle export failed',
     errorExportAlembic: 'Alembic (.abc) export failed',
+    errorExportHairCards: 'Hair Cards GLB export failed',
     errorLoadTargetGlb: 'Failed to load target head GLB',
     errorLoadReferenceGlb: 'Failed to load reference head GLB',
     errorLoadProjectJson: 'Failed to load project file',
@@ -400,8 +401,11 @@ export const en: TranslationCatalog = {
       destinationLabel: 'Destination',
       unrealTitle: 'Unreal Engine',
       blenderTitle: 'Blender',
+      hairCardsTitle: 'Hair Cards',
       unrealSubtitle: 'Alembic groom for Unreal and MetaHuman',
       blenderSubtitle: 'Editable curves and import script in one ZIP',
+      hairCardsSubtitle:
+        'Tapered card strips & baked Color/Alpha/Flow/Depth PNG atlases in one masked .GLB',
       includeLabel: 'Include',
       scalpHair: 'Scalp hair',
       facialHair: 'Facial hair',
@@ -482,6 +486,18 @@ export const en: TranslationCatalog = {
       downloadBlenderUnfittedBtn: 'Download Unfitted Blender .zip',
       blenderNextStep:
         'Extract both files together. Open the .py file in Blender’s Scripting tab and click Run Script.',
+      hairCardsSectionLabel: 'Hair Cards',
+      hairCardsTargetCountLabel: 'Card strips',
+      hairCardsAtlasSizeLabel: 'Atlas size',
+      hairCardsAlphaCutoffLabel: 'Alpha cutoff',
+      hairCardsStripsUnit: 'strips',
+      hairCardsTrisUnit: 'tris',
+      hairCardsAtlasesNote:
+        'Embedded PNG atlases: Color+Alpha (4px edge dilation), Alpha, Flow, Depth',
+      downloadHairCardsBtn: 'Download Hair Cards .glb',
+      downloadHairCardsUnfittedBtn: 'Download Unfitted Hair Cards .glb',
+      hairCardsNextStep:
+        'Import .glb in Unreal, Blender, or Unity. Masked Color+Alpha is active; Alpha, Flow, and Depth PNG atlases are embedded.',
     },
     footer: {
       back: 'Back',

@@ -26,6 +26,8 @@ export type {
   ExampleModelId,
   ExportDestinationId,
   ExportPreviewConfig,
+  ExportPreviewMode,
+  HairCardsGlbDownloadResult,
   HairStats,
   HairViewportSettings,
   Mesh2HairPluginCallbacks,

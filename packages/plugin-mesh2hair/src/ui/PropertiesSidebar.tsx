@@ -42,6 +42,8 @@ import {
   type GroomExportFilter,
   type GroomExportTransform,
   type GroomPhysicalExportMetrics,
+  type HairCardsExportConfig,
+  type HairCardsExportMetrics,
   type HairGenerationMethod,
   type HairGeometryType,
   type HairStylePresetId,
@@ -95,6 +97,8 @@ interface PropertiesSidebarProps {
   targetImportFrame: TargetImportFrame;
   unfittedExportFrame: UnfittedExportFrame;
   physicalExportMetrics: GroomPhysicalExportMetrics | null;
+  hairCardsConfig: HairCardsExportConfig;
+  hairCardsMetrics: HairCardsExportMetrics | null;
   activePreset: HairStylePresetId;
   activeExample: ExampleModelId | null;
   stats: HairStats | null;
@@ -150,8 +154,10 @@ interface PropertiesSidebarProps {
   onToggleExportCompareSource: (compare: boolean) => void;
   onSelectExportCameraView: (view: 'front' | 'side' | 'back') => void;
   onFrameExportFit: () => void;
+  onChangeHairCardsConfig: (patch: Partial<HairCardsExportConfig>) => void;
   onExportAlembic: () => void;
   onExportMetaHumanBundle: () => void;
+  onExportHairCardsGLB: () => void;
   onExportBlenderOBJ: () => void;
   onExportCurvesJSON: () => void;
   onExportGLB: () => void;
@@ -292,6 +298,8 @@ export function PropertiesSidebar({
   targetImportFrame,
   unfittedExportFrame,
   physicalExportMetrics,
+  hairCardsConfig,
+  hairCardsMetrics,
   activePreset,
   activeExample,
   stats,
@@ -343,8 +351,10 @@ export function PropertiesSidebar({
   onToggleExportCompareSource,
   onSelectExportCameraView,
   onFrameExportFit,
+  onChangeHairCardsConfig,
   onExportAlembic,
   onExportMetaHumanBundle,
+  onExportHairCardsGLB,
   onExportBlenderOBJ,
   onExportCurvesJSON,
   onExportGLB,
@@ -2809,16 +2819,16 @@ export function PropertiesSidebar({
               </button>
             </div>
 
-            {/* DESTINATION: Unreal Engine vs Blender */}
+            {/* DESTINATION: Unreal Engine vs Blender vs Hair Cards */}
             <section className="flex flex-col gap-2">
               <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9aa1ae]">
                 {t.sidebar.exportStep.destinationLabel}
               </span>
-              <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#1f2229] border border-white/10">
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#1f2229] border border-white/10">
                 <button
                   type="button"
                   onClick={() => onChangeExportDestination('unreal')}
-                  className={`py-2 px-3 rounded-lg text-xs transition-colors whitespace-nowrap truncate cursor-pointer ${
+                  className={`py-2 px-2 rounded-lg text-[11.5px] transition-colors whitespace-nowrap truncate cursor-pointer ${
                     exportDestination === 'unreal'
                       ? 'bg-[#302216] border border-[#c86b1c] text-[#f58220] font-semibold'
                       : 'border border-transparent text-[#e6e8ec] hover:text-white font-medium'
@@ -2829,7 +2839,7 @@ export function PropertiesSidebar({
                 <button
                   type="button"
                   onClick={() => onChangeExportDestination('blender')}
-                  className={`py-2 px-3 rounded-lg text-xs transition-colors whitespace-nowrap truncate cursor-pointer ${
+                  className={`py-2 px-2 rounded-lg text-[11.5px] transition-colors whitespace-nowrap truncate cursor-pointer ${
                     exportDestination === 'blender'
                       ? 'bg-[#302216] border border-[#c86b1c] text-[#f58220] font-semibold'
                       : 'border border-transparent text-[#e6e8ec] hover:text-white font-medium'
@@ -2837,11 +2847,24 @@ export function PropertiesSidebar({
                 >
                   {t.sidebar.exportStep.blenderTitle}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeExportDestination('hairCards')}
+                  className={`py-2 px-2 rounded-lg text-[11.5px] transition-colors whitespace-nowrap truncate cursor-pointer ${
+                    exportDestination === 'hairCards'
+                      ? 'bg-[#302216] border border-[#c86b1c] text-[#f58220] font-semibold'
+                      : 'border border-transparent text-[#e6e8ec] hover:text-white font-medium'
+                  }`}
+                >
+                  {t.sidebar.exportStep.hairCardsTitle}
+                </button>
               </div>
               <p className="text-xs text-[#9aa1ae]">
                 {exportDestination === 'unreal'
                   ? t.sidebar.exportStep.unrealSubtitle
-                  : t.sidebar.exportStep.blenderSubtitle}
+                  : exportDestination === 'blender'
+                    ? t.sidebar.exportStep.blenderSubtitle
+                    : t.sidebar.exportStep.hairCardsSubtitle}
               </p>
             </section>
 
@@ -2894,6 +2917,101 @@ export function PropertiesSidebar({
                 </button>
               </div>
             </section>
+
+            {/* HAIR CARDS: Strip budget, baked PNG atlas resolution, and masked GLB alpha cutoff */}
+            {exportDestination === 'hairCards' && (
+              <section className="flex flex-col gap-3 pt-0.5">
+                <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9aa1ae]">
+                  {t.sidebar.exportStep.hairCardsSectionLabel}
+                </span>
+
+                <SliderRow
+                  label={t.sidebar.exportStep.hairCardsTargetCountLabel}
+                  value={hairCardsConfig.targetCardCount}
+                  min={32}
+                  max={600}
+                  step={8}
+                  debounceMs={120}
+                  format={(v) => String(Math.round(v))}
+                  onChange={(val) =>
+                    onChangeHairCardsConfig({
+                      targetCardCount: Math.round(val),
+                    })
+                  }
+                />
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-[#c5cad3] font-medium">
+                      {t.sidebar.exportStep.hairCardsAtlasSizeLabel}
+                    </span>
+                    <span className="font-mono tabular-nums text-[11px] text-[#9aa1ae]">
+                      {hairCardsConfig.atlasSize}×{hairCardsConfig.atlasSize}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#1f2229] border border-white/10">
+                    {([512, 1024, 2048] as const).map((sz) => (
+                      <button
+                        key={sz}
+                        type="button"
+                        onClick={() =>
+                          onChangeHairCardsConfig({ atlasSize: sz })
+                        }
+                        className={`py-1.5 px-2 rounded-lg text-xs font-mono tabular-nums transition-colors whitespace-nowrap cursor-pointer ${
+                          hairCardsConfig.atlasSize === sz
+                            ? 'bg-[#302216] border border-[#c86b1c] text-[#f58220] font-semibold'
+                            : 'border border-transparent text-[#e6e8ec] hover:text-white font-medium'
+                        }`}
+                      >
+                        {sz}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <SliderRow
+                  label={t.sidebar.exportStep.hairCardsAlphaCutoffLabel}
+                  value={hairCardsConfig.alphaCutoff}
+                  min={0.1}
+                  max={0.75}
+                  step={0.02}
+                  debounceMs={80}
+                  format={(v) => v.toFixed(2)}
+                  onChange={(val) =>
+                    onChangeHairCardsConfig({
+                      alphaCutoff: Number(val.toFixed(2)),
+                    })
+                  }
+                />
+
+                {hairCardsMetrics && (
+                  <div className="flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[11px] font-mono tabular-nums text-[#c5cad3]">
+                    <span>
+                      {formatNumber(hairCardsMetrics.cardCount)}{' '}
+                      {t.sidebar.exportStep.hairCardsStripsUnit}
+                    </span>
+                    <span aria-hidden="true" className="text-[#69707d]">
+                      ·
+                    </span>
+                    <span>
+                      {formatNumber(hairCardsMetrics.triangleCount)}{' '}
+                      {t.sidebar.exportStep.hairCardsTrisUnit}
+                    </span>
+                    <span aria-hidden="true" className="text-[#69707d]">
+                      ·
+                    </span>
+                    <span>
+                      {hairCardsMetrics.atlasSize}×{hairCardsMetrics.atlasSize}{' '}
+                      px
+                    </span>
+                  </div>
+                )}
+
+                <p className="text-[11px] leading-relaxed text-[#8d95a3]">
+                  {t.sidebar.exportStep.hairCardsAtlasesNote}
+                </p>
+              </section>
+            )}
 
             {/* REFERENCE METAHUMAN LOD0: Align to source mannequin (ear centres + crown) & bake LOD0 root anchors */}
             <section className="flex flex-col gap-2.5">
@@ -4156,7 +4274,9 @@ export function PropertiesSidebar({
             onClick={
               exportDestination === 'unreal'
                 ? onExportAlembic
-                : onExportMetaHumanBundle
+                : exportDestination === 'blender'
+                  ? onExportMetaHumanBundle
+                  : onExportHairCardsGLB
             }
             className="w-full py-3 px-4 rounded-xl bg-[#f58220] hover:bg-[#ff9233] disabled:opacity-40 disabled:pointer-events-none text-sm font-bold text-[#141518] flex items-center justify-center transition-colors whitespace-nowrap truncate cursor-pointer"
           >
@@ -4164,14 +4284,20 @@ export function PropertiesSidebar({
               ? isUnfittedExport
                 ? t.sidebar.exportStep.downloadUnrealUnfittedBtn
                 : t.sidebar.exportStep.downloadUnrealBtn
-              : isUnfittedExport
-                ? t.sidebar.exportStep.downloadBlenderUnfittedBtn
-                : t.sidebar.exportStep.downloadBlenderBtn}
+              : exportDestination === 'blender'
+                ? isUnfittedExport
+                  ? t.sidebar.exportStep.downloadBlenderUnfittedBtn
+                  : t.sidebar.exportStep.downloadBlenderBtn
+                : isUnfittedExport
+                  ? t.sidebar.exportStep.downloadHairCardsUnfittedBtn
+                  : t.sidebar.exportStep.downloadHairCardsBtn}
           </button>
           <p className="text-xs leading-relaxed text-[#9aa1ae]">
             {exportDestination === 'unreal'
               ? t.sidebar.exportStep.unrealNextStep
-              : t.sidebar.exportStep.blenderNextStep}
+              : exportDestination === 'blender'
+                ? t.sidebar.exportStep.blenderNextStep
+                : t.sidebar.exportStep.hairCardsNextStep}
           </p>
         </div>
       ) : (

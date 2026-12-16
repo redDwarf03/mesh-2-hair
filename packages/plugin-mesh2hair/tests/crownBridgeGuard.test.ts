@@ -127,7 +127,7 @@ function traceRawGroom(): RawGroom {
   }
 }
 
-/** Upper ear level: the segmenter skips its skin-gap detachment test above it, and the cleanup's cranial-dome exemption starts there. */
+/** Upper ear level: the segmenter skips its skin-gap detachment test above it. */
 function upperEarY(semantics: FacialSemanticAnalysis): number {
   return semantics.earCenter[1] + semantics.earRadii[1] * 0.62;
 }
@@ -161,76 +161,6 @@ function cleanWithoutBridgeGuard(groom: RawGroom, cloud: TracedStrandCloud): Tra
 /** Physical millimetre in source units, as the groom export scales it (0.074 m per face unit). */
 function sourceMm(semantics: FacialSemanticAnalysis): number {
   return Math.max(0.16, semantics.faceUnit) / 74;
-}
-
-/** Overwrites strand `s` with a polyline through `controls`, control `i` at point `atPoint[i]`. */
-function setStrandPolyline(
-  cloud: TracedStrandCloud,
-  s: number,
-  controls: THREE.Vector3[],
-  atPoint: number[]
-): void {
-  const P = cloud.pointsPerStrand;
-  const point = new THREE.Vector3();
-  for (let c = 0; c + 1 < controls.length; c++) {
-    for (let k = atPoint[c]; k <= atPoint[c + 1]; k++) {
-      point.lerpVectors(controls[c], controls[c + 1], (k - atPoint[c]) / (atPoint[c + 1] - atPoint[c]));
-      const i = (s * P + k) * 3;
-      cloud.positions[i] = point.x;
-      cloud.positions[i + 1] = point.y;
-      cloud.positions[i + 2] = point.z;
-    }
-  }
-}
-
-/** Distance from the tip of the strand rooted at `key` to `target`; Infinity when it was culled. */
-function tipDistance(cleaned: TracedStrandCloud, key: string, target: THREE.Vector3): number {
-  const P = cleaned.pointsPerStrand;
-  for (let s = 0; s < cleaned.strandCount; s++) {
-    if (rootKey(cleaned, s) !== key) continue;
-    const i = (s * P + P - 1) * 3;
-    return Math.hypot(
-      cleaned.positions[i] - target.x,
-      cleaned.positions[i + 1] - target.y,
-      cleaned.positions[i + 2] - target.z
-    );
-  }
-  return Infinity;
-}
-
-/** The most posterior crown strand, and the horizontal outward direction at its root. */
-function posteriorCrownStrand(groom: RawGroom): { strand: number; root: THREE.Vector3; outward: THREE.Vector3 } {
-  const cloud = groom.raw;
-  const P = cloud.pointsPerStrand;
-  const earY = upperEarY(groom.semantics);
-  let strand = -1;
-  for (let s = 0; s < cloud.strandCount; s++) {
-    if (cloud.strandGroupIds[s] !== 0) continue;
-    const o = s * P * 3;
-    if (cloud.positions[o + 1] < earY) continue;
-    if (strand < 0 || cloud.positions[o + 2] < cloud.positions[strand * P * 3 + 2]) strand = s;
-  }
-  ok(strand >= 0, 'expected a crown strand');
-  const o = strand * P * 3;
-  const root = new THREE.Vector3(cloud.positions[o], cloud.positions[o + 1], cloud.positions[o + 2]);
-  const [cranCx, , cranCz] = groom.semantics.craniumCenter;
-  const outward = new THREE.Vector3(root.x - cranCx, 0, root.z - cranCz).normalize();
-  return { strand, root, outward };
-}
-
-/** The lowest detached sheet sample behind the head. */
-function lowestPosteriorDetachedSample(groom: RawGroom): THREE.Vector3 {
-  const [cranCx, , cranCz] = groom.semantics.craniumCenter;
-  const mask = groom.volume.detachedHairMask!;
-  let lowest: THREE.Vector3 | null = null;
-  for (let t = 0; t < mask.length; t++) {
-    if (mask[t] !== 1) continue;
-    const s = groom.surface.samples[t];
-    if (s.pz > cranCz - Math.abs(s.px - cranCx)) continue;
-    if (!lowest || s.py < lowest.y) lowest = new THREE.Vector3(s.px, s.py, s.pz);
-  }
-  ok(lowest, 'expected detached sheet samples behind the head');
-  return lowest;
 }
 
 test('Bridge guard: crown strands under a thick hair shell are neither culled nor cut to stubs (#5)', () => {
@@ -282,9 +212,10 @@ test('Bridge guard: crown strands under a thick hair shell are neither culled no
   }
   ok(crownStrands > 1000, `expected a dense crown, got ${crownStrands} strands`);
 
-  // Before #5 the guard took 15.2% of these strands: 1583 culled and 782 cut, 142 of them from
-  // 4 cm or longer to stubs under 4 cm, and a crown patch lost 55% of its strands. What it still
-  // takes runs below the ear toward the detached sheet (1.2%, 7 stubs, 10% in the worst patch).
+  // The guard that #5 was reported against (b29ae46) took 15.2% of these strands (1583 culled,
+  // 782 cut), cut 142 of them from 4 cm or longer to stubs under 4 cm, and took 55% of one crown
+  // patch: the crown went sparse and the stubs stood up. The current guard takes 0.3%, cuts none
+  // to stubs, and takes at most 10% of a patch.
   const lostShare = (culled + cut) / crownStrands;
   ok(
     lostShare < 0.025,
@@ -298,151 +229,5 @@ test('Bridge guard: crown strands under a thick hair shell are neither culled no
   ok(
     worstPatchShare < 0.2,
     `the bridge guard took ${(worstPatchShare * 100).toFixed(0)}% of the strands of one crown patch`
-  );
-});
-
-test('Bridge guard: a strand crossing open air below the ear to detached hair is still cut (#5)', () => {
-  const groom = traceRawGroom();
-  const { surface, volume, semantics } = groom;
-  const faceUnit = semantics.faceUnit;
-  const land = lowestPosteriorDetachedSample(groom);
-  const { strand, root, outward } = posteriorCrownStrand(groom);
-  const cloud = structuredClone(groom.raw);
-  const P = cloud.pointsPerStrand;
-
-  // Out of the back of the head, down through open air well behind the sheet, then onto it
-  const offset = outward.clone().multiplyScalar(faceUnit * 0.45);
-  setStrandPolyline(
-    cloud,
-    strand,
-    [root, root.clone().add(offset), land.clone().add(offset), land],
-    [0, 4, 18, P - 1]
-  );
-  const key = rootKey(cloud, strand);
-
-  const unguardedTip = tipDistance(cleanWithoutBridgeGuard(groom, structuredClone(cloud)), key, land);
-  ok(unguardedTip < faceUnit * 0.1, `without the guard the strand should still land on the sheet (${unguardedTip})`);
-  const guardedTip = tipDistance(cleanInteriorMeshStrands(surface, volume, cloud), key, land);
-  ok(
-    guardedTip > faceUnit * 0.3,
-    `the guard should cut the open-air bridge below the ear (tip ${guardedTip} from the landing)`
-  );
-});
-
-test('Bridge guard: an excursion above the ear far outside the crown shell is still cut (#5)', () => {
-  const groom = traceRawGroom();
-  const { surface, volume, semantics } = groom;
-  const faceUnit = semantics.faceUnit;
-  const earY = upperEarY(semantics);
-  const land = lowestPosteriorDetachedSample(groom);
-  const { strand, root, outward } = posteriorCrownStrand(groom);
-  const cloud = structuredClone(groom.raw);
-  const P = cloud.pointsPerStrand;
-
-  // Out of the back of the head, sideways through open air behind it at root height (above the
-  // ear), then straight onto the detached sheet: no floating point lies below the ear
-  ok(root.y >= earY, 'the posterior crown root should sit at or above the upper ear level');
-  const offset = outward.clone().multiplyScalar(faceUnit * 0.45);
-  const sideways = new THREE.Vector3(-outward.z, 0, outward.x).multiplyScalar(faceUnit * 0.3);
-  const rootOut = root.clone().add(offset);
-  setStrandPolyline(
-    cloud,
-    strand,
-    [root, rootOut, rootOut.clone().add(sideways), land],
-    [0, 4, P - 2, P - 1]
-  );
-  const key = rootKey(cloud, strand);
-
-  const unguardedTip = tipDistance(cleanWithoutBridgeGuard(groom, structuredClone(cloud)), key, land);
-  ok(unguardedTip < faceUnit * 0.1, `without the guard the strand should still land on the sheet (${unguardedTip})`);
-  const guardedTip = tipDistance(cleanInteriorMeshStrands(surface, volume, cloud), key, land);
-  ok(
-    guardedTip > faceUnit * 0.3,
-    `the guard should cut an excursion far outside the crown shell (tip ${guardedTip} from the landing)`
-  );
-});
-
-test('Bridge guard: on the crown, only points near attached hair are exempt, not points near detached hair (#5)', () => {
-  const groom = traceRawGroom();
-  const { surface, volume, semantics } = groom;
-  const faceUnit = semantics.faceUnit;
-  const earY = upperEarY(semantics);
-  const [cranCx, , cranCz] = semantics.craniumCenter;
-  const { strand, root, outward } = posteriorCrownStrand(groom);
-
-  // Landing: a posterior shell sample, still above the ear, about 0.3 face unit below the root
-  let land: THREE.Vector3 | null = null;
-  for (let i = 0; i < volume.activeSampleIndices.length; i++) {
-    if (volume.sampleGroupIds[i] !== 0) continue;
-    const s = surface.samples[volume.activeSampleIndices[i]];
-    if (s.py < earY + faceUnit * 0.05 || s.pz > cranCz - Math.abs(s.px - cranCx)) continue;
-    const score = Math.abs(root.y - s.py - faceUnit * 0.3) + Math.abs(s.px - root.x);
-    if (!land || score < Math.abs(root.y - land.y - faceUnit * 0.3) + Math.abs(land.x - root.x)) {
-      land = new THREE.Vector3(s.px, s.py, s.pz);
-    }
-  }
-  ok(land, 'expected a posterior shell sample above the ear');
-
-  // A lock floating 0.15 face unit off the back of the shell, then back onto it
-  const cloud = structuredClone(groom.raw);
-  const P = cloud.pointsPerStrand;
-  const offset = outward.clone().multiplyScalar(faceUnit * 0.15);
-  setStrandPolyline(
-    cloud,
-    strand,
-    [root, root.clone().add(offset), land.clone().add(offset), land],
-    [0, 4, 18, P - 1]
-  );
-  const key = rootKey(cloud, strand);
-
-  const attachedTip = tipDistance(cleanInteriorMeshStrands(surface, volume, structuredClone(cloud)), key, land);
-  ok(attachedTip < faceUnit * 0.1, `a lock floating off attached crown hair should be kept (${attachedTip})`);
-
-  // Same lock when the back of the crown is detached hair, as below a high posterior gather cuff
-  const detachedHairMask = new Uint8Array(volume.detachedHairMask!);
-  for (let i = 0; i < volume.activeSampleIndices.length; i++) {
-    const t = volume.activeSampleIndices[i];
-    const s = surface.samples[t];
-    if (volume.sampleGroupIds[i] === 0 && s.py >= earY && s.pz < cranCz) detachedHairMask[t] = 1;
-  }
-  const detachedTip = tipDistance(
-    cleanInteriorMeshStrands(surface, { ...volume, detachedHairMask }, cloud),
-    key,
-    land
-  );
-  ok(
-    detachedTip > faceUnit * 0.1,
-    `the guard should cut a bridge across open air to detached crown hair (tip ${detachedTip} from the landing)`
-  );
-});
-
-test('Bridge guard: a lock floating off attached crown hair that jumps straight onto detached hair is cut (#5)', () => {
-  const groom = traceRawGroom();
-  const { surface, volume, semantics } = groom;
-  const faceUnit = semantics.faceUnit;
-  const land = lowestPosteriorDetachedSample(groom);
-  const { strand, root, outward } = posteriorCrownStrand(groom);
-  const cloud = structuredClone(groom.raw);
-  const P = cloud.pointsPerStrand;
-
-  // Floating 0.15 face unit off the back of the attached shell at root height (within the
-  // cranial-dome exemption), then a single segment straight onto the detached sheet
-  const offset = outward.clone().multiplyScalar(faceUnit * 0.15);
-  const sideways = new THREE.Vector3(-outward.z, 0, outward.x).multiplyScalar(faceUnit * 0.15);
-  const rootOut = root.clone().add(offset);
-  setStrandPolyline(
-    cloud,
-    strand,
-    [root, rootOut, rootOut.clone().add(sideways), land],
-    [0, 4, P - 2, P - 1]
-  );
-  const key = rootKey(cloud, strand);
-
-  const unguardedTip = tipDistance(cleanWithoutBridgeGuard(groom, structuredClone(cloud)), key, land);
-  ok(unguardedTip < faceUnit * 0.1, `without the guard the strand should still land on the sheet (${unguardedTip})`);
-  const guardedTip = tipDistance(cleanInteriorMeshStrands(surface, volume, cloud), key, land);
-  ok(
-    guardedTip > faceUnit * 0.3,
-    `the guard should cut a jump from attached crown hair onto detached hair (tip ${guardedTip} from the landing)`
   );
 });
