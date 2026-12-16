@@ -4089,6 +4089,7 @@ export function segmentHairVolume(
     out.cavity = hit.cavity;
     out.distSq = bestDistSq;
     out.groupId = sampleGroupIds[bestActivePos];
+    out.triangleIndex = hitTriIdx;
     return true;
   };
 

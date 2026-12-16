@@ -1197,6 +1197,7 @@ export function cleanInteriorMeshStrands(
     cavity: 0,
     distSq: 0,
     groupId: 0,
+    triangleIndex: -1,
   };
 
   let hasDetachedHair = Boolean(
@@ -1216,6 +1217,35 @@ export function cleanInteriorMeshStrands(
   const maxBridgeLandSurfSq = maxBridgeLandSurfDist * maxBridgeLandSurfDist;
   const minBridgeChordDist = Math.max(0.03, faceUnit * 0.12);
   const minBridgeChordSq = minBridgeChordDist * minBridgeChordDist;
+  // On the cranial dome a strand runs through the cranial hair volume, not across a gap: a root
+  // under a thick sculpted shell (crown, parting) climbs from the scalp through air the exterior
+  // flood fill reaches, and a volumized lock floats a few millimetres off the shell. Both points are
+  // farther than `minBridgeMidAirDist` from the hair surface, and `isEmptyExteriorAirBetween` counts
+  // any few-millimetre run of that air, so testing them culled crown strands or cut them to stubs
+  // (#5). Above the upper ear level (where the segmenter stops its skin-gap detachment test), a
+  // point within a shell depth of attached hair is therefore no bridge start when it lies under
+  // that hair; when it floats above it, it is a bridge start only if the strand jumps from it
+  // straight onto detached hair. A point near detached hair or farther out is tested in full.
+  const cranialVolumeMinY = semantics.earCenter[1] + semantics.earRadii[1] * 0.62;
+  const maxCranialShellDepth = Math.max(minBridgeMidAirDist * 2, faceUnit * 0.3);
+  const maxCranialShellDepthSq = maxCranialShellDepth * maxCranialShellDepth;
+  const cranCy = semantics.craniumCenter[1];
+  const detachedHairMask = volume.detachedHairMask;
+  /** Whether (x, y, z) lies above the `airHitScratch` hit surface, its normal turned away from the cranium */
+  const isAboveHitSurface = (x: number, y: number, z: number): boolean => {
+    const ox = airHitScratch.px - cranCx;
+    const oy = airHitScratch.py - cranCy;
+    const oz = airHitScratch.pz - cranCz;
+    const facing =
+      airHitScratch.pnx * ox + airHitScratch.pny * oy + airHitScratch.pnz * oz < 0 ? -1 : 1;
+    return (
+      facing *
+        ((x - airHitScratch.px) * airHitScratch.pnx +
+          (y - airHitScratch.py) * airHitScratch.pny +
+          (z - airHitScratch.pz) * airHitScratch.pnz) >
+      0
+    );
+  };
 
   let culledCount = 0;
 
@@ -1285,10 +1315,20 @@ export function cleanInteriorMeshStrands(
           const my = pos[idxM + 1];
           const mz = pos[idxM + 2];
           // Check if interior point `p` is floating far out in open air away from any active hair surface
-          if (
-            volume.queryNearestSurface(mx, my, mz, airHitScratch, 0) &&
-            airHitScratch.distSq <= minBridgeMidAirSq
-          ) {
+          airHitScratch.triangleIndex = -1;
+          const hasNearHair = volume.queryNearestSurface(mx, my, mz, airHitScratch, 0);
+          if (hasNearHair && airHitScratch.distSq <= minBridgeMidAirSq) {
+            continue;
+          }
+          // Within a shell depth of attached hair on the dome (#5): under it, the strand climbs or
+          // flows through the cranial hair volume; above it, only a jump onto detached hair counts
+          const inCranialHairVolume =
+            hasNearHair &&
+            my >= cranialVolumeMinY &&
+            airHitScratch.distSq <= maxCranialShellDepthSq &&
+            airHitScratch.triangleIndex >= 0 &&
+            detachedHairMask?.[airHitScratch.triangleIndex] !== 1;
+          if (inCranialHairVolume && !isAboveHitSurface(mx, my, mz)) {
             continue;
           }
           // Only treat as an open-air bridge if a downstream point `pLand > p` re-enters near an active hair surface across exterior air!
@@ -1305,6 +1345,23 @@ export function cleanInteriorMeshStrands(
               (lx - sx0) * (lx - sx0) +
               (ly - sy0) * (ly - sy0) +
               (lz - sz0) * (lz - sz0);
+            if (inCranialHairVolume) {
+              // Only the first point back near hair ends this float above attached crown hair: a
+              // bridge if it is detached hair reached from `p` across exterior air
+              airHitScratch.triangleIndex = -1;
+              if (
+                !volume.queryNearestSurface(lx, ly, lz, airHitScratch, 0) ||
+                airHitScratch.distSq > maxBridgeLandSurfSq
+              ) {
+                continue;
+              }
+              landedOnDistantMass =
+                chordD2 >= minBridgeChordSq &&
+                airHitScratch.triangleIndex >= 0 &&
+                detachedHairMask?.[airHitScratch.triangleIndex] === 1 &&
+                volume.isEmptyExteriorAirBetween(mx, my, mz, lx, ly, lz);
+              break;
+            }
             if (chordD2 < minBridgeChordSq) continue;
             if (
               volume.queryNearestSurface(lx, ly, lz, airHitScratch, 0) &&

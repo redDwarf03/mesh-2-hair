@@ -205,6 +205,8 @@ export interface NearestSurfaceQuery {
   cavity: number;
   distSq: number;
   groupId: number;
+  /** Source triangle of the nearest active sample (set by `SegmentedHairVolume.queryNearestSurface`) */
+  triangleIndex?: number;
 }
 
 /**
