@@ -62,6 +62,7 @@ import {
   type TargetImportFrame,
   type TopologyCompatibilityResult,
   type TracedStrandCloud,
+  type UnfittedExportFrame,
 } from './mesh2hair';
 import type {
   BlenderMetaHumanZipResult,
@@ -194,10 +195,13 @@ function buildCircleRingGeometry(segments = 40): THREE.BufferGeometry {
  * - Red (`#ef4444`): UE5 `+X` Forward (`+Z` in Three.js, pointing toward nose)
  * - Green (`#22c55e`): UE5 `+Y` Right (`-X` in Three.js, pointing toward character's right ear)
  * - Blue (`#3b82f6`): UE5 `+Z` Up (`+Y` in Three.js, pointing upward toward crown from `Z = 150 cm`)
+ * With `sourceImportFrame = 'ue5InterchangeXZY'` (unfitted Source mesh placement), UE5 `+X` / `+Y` follow
+ * Three.js `+X` / `+Z` instead, matching where the export offsets actually move the curves.
  */
 function buildUE5PivotTriadGeometry(
   pivotThree: [number, number, number],
-  baseCmPerNormalizedUnit: number
+  baseCmPerNormalizedUnit: number,
+  sourceImportFrame?: TargetImportFrame
 ): THREE.BufferGeometry {
   const [px, py, pz] = pivotThree;
   const invCm = 1 / Math.max(1e-4, baseCmPerNormalizedUnit);
@@ -240,10 +244,16 @@ function buildUE5PivotTriadGeometry(
     cursor += 3;
   };
 
-  // UE5 +X Forward (Red) -> Three.js +Z
-  pushSeg(px, py, pz, px, py, pz + lenFwd, 0.96, 0.3, 0.28);
-  // UE5 +Y Character Right (Green) -> Three.js -X
-  pushSeg(px, py, pz, px - lenRight, py, pz, 0.22, 0.85, 0.48);
+  if (sourceImportFrame === 'ue5InterchangeXZY') {
+    // UE5 +X (Red) -> Three.js +X, UE5 +Y (Green) -> Three.js +Z  [(x, y, z) -> (x, z, y)]
+    pushSeg(px, py, pz, px + lenRight, py, pz, 0.96, 0.3, 0.28);
+    pushSeg(px, py, pz, px, py, pz + lenFwd, 0.22, 0.85, 0.48);
+  } else {
+    // UE5 +X Forward (Red) -> Three.js +Z
+    pushSeg(px, py, pz, px, py, pz + lenFwd, 0.96, 0.3, 0.28);
+    // UE5 +Y Character Right (Green) -> Three.js -X
+    pushSeg(px, py, pz, px - lenRight, py, pz, 0.22, 0.85, 0.48);
+  }
   // UE5 +Z Up (Blue) -> Three.js +Y
   pushSeg(px, py, pz, px, py + lenUp, pz, 0.28, 0.62, 0.98);
 
@@ -2422,6 +2432,20 @@ class Mesh2HairPluginRuntime
     return this.pipeline.getTargetImportFrame();
   }
 
+  public setUnfittedExportFrame(frame: UnfittedExportFrame): void {
+    if (this.pipeline.getUnfittedExportFrame() === frame) return;
+    this.pipeline.setUnfittedExportFrame(frame);
+    this.exportPreviewGeoKey = '';
+    if (this.isExportPreviewStep && this.exportPreview.enabled) {
+      this.syncExportPreviewGeometryAndTransform();
+    }
+    this.ctx.requestRender();
+  }
+
+  public getUnfittedExportFrame(): UnfittedExportFrame {
+    return this.pipeline.getUnfittedExportFrame();
+  }
+
   public setExportPreview(config: ExportPreviewConfig): void {
     const cleanTransform = sanitizeGroomExportTransform(config.transform);
     const wasEnabled = this.exportPreview.enabled;
@@ -2505,6 +2529,7 @@ class Mesh2HairPluginRuntime
       this.targetHeadVersion,
       this.referenceHeadVersion,
       this.pipeline.getTargetImportFrame(),
+      this.pipeline.getUnfittedExportFrame(),
       groupKey,
       geoCfg.strandWidth.toFixed(6),
       (geoCfg.facialStrandWidth ?? 0.0042).toFixed(6),
@@ -2555,11 +2580,16 @@ class Mesh2HairPluginRuntime
         const xf = createCoordinateTransformer(
           'ue5MetaHumanCentimeters',
           volume,
-          tform
+          tform,
+          {
+            sourceMeshFrame: this.pipeline.getUnfittedSourceMeshFrame(),
+            importFrame: this.pipeline.getTargetImportFrame(),
+          }
         );
         this.exportPreviewAxesLines.geometry = buildUE5PivotTriadGeometry(
           xf.pivotThree,
-          xf.baseCmPerNormalizedUnit
+          xf.baseCmPerNormalizedUnit,
+          xf.sourceImportFrame
         );
       } else {
         this.exportPreviewAxesLines.geometry = new THREE.BufferGeometry();
@@ -2633,7 +2663,11 @@ class Mesh2HairPluginRuntime
       const xf = createCoordinateTransformer(
         'ue5MetaHumanCentimeters',
         volume,
-        tform
+        tform,
+        {
+          sourceMeshFrame: this.pipeline.getUnfittedSourceMeshFrame(),
+          importFrame: this.pipeline.getTargetImportFrame(),
+        }
       );
       const [p0x, p0y, p0z] = xf.pivotThree;
       const [p1x, p1y, p1z] = xf.transformPointToThreePreview(p0x, p0y, p0z);
@@ -3111,6 +3145,7 @@ class Mesh2HairPluginRuntime
       hasChromaKeyHead: surface.hasChromaKeyMask,
       detectedArchetype: volume.semantics.detectedArchetype,
       resolvedArchetype: volume.semantics.resolvedArchetype,
+      archetypeEvidence: volume.semantics.archetypeEvidence,
       resolvedHairstyle: volume.semantics.resolvedHairstyle,
       resolvedFacialHair: volume.semantics.resolvedFacialHair,
       detectedHairstyle: volume.semantics.detectedHairstyle,
@@ -3923,7 +3958,11 @@ class Mesh2HairPluginRuntime
       ? createCoordinateTransformer(
           'threeYUpNormalized',
           this.pipeline.getVolume(),
-          cleanTransform
+          cleanTransform,
+          {
+            sourceMeshFrame: this.pipeline.getUnfittedSourceMeshFrame(),
+            importFrame: this.pipeline.getTargetImportFrame(),
+          }
         )
       : null;
 

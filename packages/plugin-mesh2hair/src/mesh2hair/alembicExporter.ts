@@ -17,6 +17,7 @@ import type {
   GroomExportTransform,
   ReferenceRootAnchorSet,
   SegmentedHairVolume,
+  SourceMeshFrame,
   TargetImportFrame,
   TracedStrandCloud,
 } from './types';
@@ -515,7 +516,8 @@ export function computeGroomExportBoundsInUE5Cm(
   exportTransform?: Partial<GroomExportTransform> | null,
   targetHead?: TargetHeadSurface | null,
   targetImportFrame?: TargetImportFrame,
-  referenceAnchors?: ReferenceRootAnchorSet | null
+  referenceAnchors?: ReferenceRootAnchorSet | null,
+  sourceMeshFrame?: SourceMeshFrame | null
 ): GroomExportBoundsCm | null {
   try {
     const payload = buildUnifiedGroomExportPayload(cloud, {
@@ -523,6 +525,7 @@ export function computeGroomExportBoundsInUE5Cm(
       targetHead,
       referenceAnchors,
       targetImportFrame,
+      sourceMeshFrame,
       allowedGroups,
       exportTransform,
     });
@@ -539,6 +542,7 @@ export function computeGroomPhysicalExportMetrics(
     targetHead?: TargetHeadSurface | null;
     referenceAnchors?: ReferenceRootAnchorSet | null;
     targetImportFrame?: TargetImportFrame;
+    sourceMeshFrame?: SourceMeshFrame | null;
     allowedGroups?: GroomExportFilter | readonly number[] | null;
     exportTransform?: Partial<GroomExportTransform> | null;
     baseStrandWidth?: number;
@@ -561,6 +565,8 @@ export interface AlembicExportOptions {
   /** Baked Reference `LOD0` triangle + barycentric root anchors for exact topology transfer & destination UV interpolation */
   referenceAnchors?: ReferenceRootAnchorSet | null;
   targetImportFrame?: TargetImportFrame;
+  /** Unfitted only (ignored with `targetHead`): export in the source `.GLB` frame (inverse normalization) */
+  sourceMeshFrame?: SourceMeshFrame | null;
   sourceName?: string;
   baseStrandWidth?: number;
   facialStrandWidth?: number;
@@ -603,6 +609,7 @@ export function serializeStrandCloudToAlembicBytes(
     targetHead: options.targetHead,
     referenceAnchors: options.referenceAnchors,
     targetImportFrame: options.targetImportFrame,
+    sourceMeshFrame: options.targetHead ? null : options.sourceMeshFrame,
     allowedGroups: options.allowedGroups,
     exportTransform: cleanTransform,
     baseStrandWidth,
@@ -666,7 +673,9 @@ export function serializeStrandCloudToAlembicBytes(
         : 'Normalized Y-Up';
   const targetDesc = options.targetHead
     ? ` [TargetGLB=${options.targetHead.name}, frame=${unified.targetImportFrame}]`
-    : '';
+    : unified.unfittedFrame === 'sourceMesh'
+      ? ` [SourceMeshFrame=glTF meters, frame=${unified.targetImportFrame}]`
+      : ' [Unfitted=approximate MetaHuman scale]';
   const xfDesc = isIdentityGroomExportTransform(cleanTransform)
     ? ''
     : ` [UE5 scale=${cleanTransform.scale.toFixed(3)}, offsetCm=(${cleanTransform.offsetXCm.toFixed(2)},${cleanTransform.offsetYCm.toFixed(2)},${cleanTransform.offsetZCm.toFixed(2)})]`;

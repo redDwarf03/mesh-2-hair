@@ -11,6 +11,7 @@ import type {
 } from '../types';
 import {
   analyzeHairSemantics,
+  resolveAccessoryKeying,
   resolveRequestedSemantics,
 } from './3a_semanticClassifier';
 import {
@@ -370,9 +371,12 @@ export function* segmentHairVolumeSteps(
 ): ProgressSteps<SegmentedHairVolume> {
   const { samples, totalTriangles, triWeldedIndices, weldedPositions } =
     surface;
-  const semantics = analyzeHairSemantics(surface, config);
   const { useChromaKey } = resolveRequestedSemantics(config);
   const chromaActive = useChromaKey && surface.hasChromaKeyMask;
+  // Optional non-melanin rigid accessory keying (e.g. cyan/blue/violet hair cuffs & ties), resolved
+  // once BEFORE despill and shared with the classifier.
+  const accessoryKeying = resolveAccessoryKeying(surface, config, chromaActive);
+  const semantics = analyzeHairSemantics(surface, config, { accessoryKeying });
 
   const {
     resolvedHairstyle,
@@ -426,36 +430,14 @@ export function* segmentHairVolumeSteps(
     accessory: 0,
   };
 
-  // Pre-evaluate optional non-melanin rigid accessory keying (e.g. cyan/blue/violet hair cuffs & ties) BEFORE despill.
-  // Only separate accessory triangles when natural melanin hair dominates (> 55% of non-skin area), protecting 100%-cyan stylized wigs.
-  const accThreshold = THREE.MathUtils.clamp(
-    config.accessoryThreshold ?? 0.16,
-    0.04,
-    0.85
-  );
-  const wantAccessoryKey =
-    (config.useAccessoryKey ?? true) &&
-    (config.accessoryThreshold ?? 0.16) > 0.005;
-  let melaninHairAreaPre = 0;
-  let candidateAccessoryAreaPre = 0;
-  if (wantAccessoryKey) {
-    for (let t = 0; t < totalTriangles; t++) {
-      const s = samples[t];
-      if (s.area < 1e-9) continue;
-      if (chromaActive && s.greenScore > config.chromaThreshold) continue;
-      if ((s.accessoryScore ?? 0) >= accThreshold) {
-        candidateAccessoryAreaPre += s.area;
-      } else {
-        melaninHairAreaPre += s.area;
-      }
-    }
-  }
-  const accessoryKeyActive =
-    wantAccessoryKey &&
-    candidateAccessoryAreaPre > 1e-7 &&
-    melaninHairAreaPre > 1e-6 &&
-    candidateAccessoryAreaPre <
-      0.45 * (melaninHairAreaPre + candidateAccessoryAreaPre);
+  const { threshold: accThreshold, active: accessoryKeyActive } = accessoryKeying;
+
+  // Long hair switches the face zones to long-hair rules (no anatomical beard region; with no facial
+  // zone resolved, every non-skin triangle outside the brow arches is head hair). Long hair found
+  // only by the bust-cut rule hangs behind or beside the head, so its face zones keep the short-hair
+  // rules: the bust-cut rule changes the hairstyle profile and the archetype, not the face zones.
+  const longHairFaceZoneRules =
+    resolvedHairstyle === 'longFemale' && !semantics.longHairFromBustCutOnly;
 
   // When user explicitly forces Stubble or Eyebrows ON even on bare skin without painted streaks
   const synthesizeCleanJawStubble =
@@ -652,7 +634,7 @@ export function* segmentHairVolumeSteps(
     }
 
     const inBeardRegion =
-      resolvedHairstyle !== 'longFemale' &&
+      !longHairFaceZoneRules &&
       absDx <= faceUnit * 0.62 &&
       s.py >= chinY - faceUnit * 0.18 &&
       s.py < mouthCleftY - faceUnit * 0.03 &&
@@ -662,7 +644,7 @@ export function* segmentHairVolumeSteps(
     if (resolvedZones.eyebrows && inAnatomicalBrowArch) {
       groupId = 4;
     } else if (
-      resolvedHairstyle === 'longFemale' &&
+      longHairFaceZoneRules &&
       !resolvedZones.mustache &&
       !resolvedZones.beard &&
       !resolvedZones.stubble

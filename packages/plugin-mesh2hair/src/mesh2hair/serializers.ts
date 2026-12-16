@@ -1,5 +1,6 @@
 import {
   type UnifiedGroomCurveSet,
+  DEFAULT_TARGET_IMPORT_FRAME,
   buildUnifiedGroomExportPayload,
 } from './groomExportContract';
 import { getGroomGroupWidthScale } from './stages/5_geometryBuilder';
@@ -17,8 +18,10 @@ import type {
   ReferenceRootAnchorSet,
   ResolvedGenerationMethod,
   SegmentedHairVolume,
+  SourceMeshFrame,
   TargetImportFrame,
   TracedStrandCloud,
+  UnfittedExportFrame,
 } from './types';
 
 export const GROOM_GROUP_NAMES: Record<number, string> = {
@@ -252,6 +255,26 @@ export interface SerializedHairCurveDocument {
     transferMode?: 'lod0Barycentric' | 'heuristic' | 'unfitted';
     targetImportFrame?: TargetImportFrame;
     targetResiduals?: TargetFitResidualReport;
+    /**
+     * Unfitted exports only: placement applied to the curves. `'sourceMesh'` keeps the uploaded `.GLB` units
+     * (glTF meters), axes (`sourceImportFrame`) and origin; `'metaHumanApprox'` uses the heuristic calibration below.
+     */
+    unfittedFrame?: UnfittedExportFrame;
+    /** Unfitted exports only: axis convention used to map the source glTF Y-up frame (`unfittedFrame = 'sourceMesh'`) */
+    sourceImportFrame?: TargetImportFrame;
+    /**
+     * Unfitted exports only: centimeters per normalized Three.js unit (before `scale`). With `pivotNormalized`
+     * and `normalization`, this inverts the placement exactly back to source `.GLB` coordinates.
+     */
+    baseCmPerNormalizedUnit?: number;
+    /** Unfitted exports only: pivot of `scale` in normalized Three.js space */
+    pivotNormalized?: [number, number, number];
+    /**
+     * Unfitted exports only: where `pivotNormalized` lands in UE5 cm after the export transform (full precision).
+     * `metaHumanApprox` inverse: `n = pivotNormalized + R((p - pivotUE5Cm) / (baseCmPerNormalizedUnit * scale))` with
+     * `R(x, y, z) = (-y, z, x)`, then `source = n / normalization.scale - normalization.offset`.
+     */
+    pivotUE5Cm?: [number, number, number];
   };
   semantics?: {
     resolvedArchetype: string;
@@ -342,10 +365,45 @@ export interface GroomCoordinateTransformer {
   unitScaleToMeters: number;
   /** Baseline centimeters per 1.0 normalized Three.js portrait unit (before `exportTransform.scale`) */
   baseCmPerNormalizedUnit: number;
-  /** Anatomical head/neck pivot in normalized Three.js space corresponding to UE5 `(0, 0, 150 cm)` */
+  /** Anatomical head/neck pivot in normalized Three.js space (export `scale` pivot; UE5 `(0, 0, 150 cm)` in `metaHumanApprox`) */
   pivotThree: [number, number, number];
   exportTransform: GroomExportTransform;
+  /** Placement actually applied: heuristic MetaHuman calibration, or exact inverse of the source `.GLB` normalization */
+  unfittedFrame: UnfittedExportFrame;
+  /** Import axis convention applied when `unfittedFrame === 'sourceMesh'` */
+  sourceImportFrame?: TargetImportFrame;
   computeSphericalRootUV: (x: number, y: number, z: number) => [number, number];
+}
+
+/** Any value other than `'sourceMesh'` (including missing values from older projects) maps to `'metaHumanApprox'`. */
+export function sanitizeUnfittedExportFrame(frame: unknown): UnfittedExportFrame {
+  return frame === 'sourceMesh' ? 'sourceMesh' : 'metaHumanApprox';
+}
+
+/** Returns a clean copy of `frame`, or `null` if its scale or offset is not usable for an exact inverse. */
+export function sanitizeSourceMeshFrame(
+  frame?: SourceMeshFrame | null
+): SourceMeshFrame | null {
+  if (!frame) return null;
+  const s = Number(frame.normalizationScale);
+  const o = frame.normalizationOffset;
+  if (!Number.isFinite(s) || s <= 0 || !Array.isArray(o) || o.length !== 3) {
+    return null;
+  }
+  const ox = Number(o[0]);
+  const oy = Number(o[1]);
+  const oz = Number(o[2]);
+  if (!Number.isFinite(ox) || !Number.isFinite(oy) || !Number.isFinite(oz)) {
+    return null;
+  }
+  return { normalizationScale: s, normalizationOffset: [ox, oy, oz] };
+}
+
+export interface CoordinateTransformerOptions {
+  /** When set, unfitted placement inverts the source `.GLB` normalization instead of the MetaHuman heuristic */
+  sourceMeshFrame?: SourceMeshFrame | null;
+  /** Axis convention mapping source glTF Y-up `(x, y, z)` into UE5 Z-up (`sourceMeshFrame` only) */
+  importFrame?: TargetImportFrame;
 }
 
 /**
@@ -354,12 +412,28 @@ export interface GroomCoordinateTransformer {
  * applies the shared **UE5 Export Transform** (`scale` around the neck pivot + `offsetXCm / offsetYCm / offsetZCm`
  * in canonical UE5 Z-Up `+X Forward, +Y Right, +Z Up` centimeters), and converts to the requested target
  * coordinate space (`blenderZUpMeters`, `ue5MetaHumanCentimeters`, or `threeYUpNormalized`).
+ *
+ * With `options.sourceMeshFrame`, the heuristic calibration is replaced by the exact inverse of the source
+ * `.GLB` normalization (`source = normalized / scale - offset`, glTF meters), mapped into UE5 centimeters with
+ * `options.importFrame` (the same convention used for fitted Target `.GLB` exports).
  */
 export function createCoordinateTransformer(
   coordinateSpace: GroomCoordinateSpace,
   volume?: SegmentedHairVolume | null,
-  rawExportTransform?: Partial<GroomExportTransform> | null
+  rawExportTransform?: Partial<GroomExportTransform> | null,
+  options: CoordinateTransformerOptions = {}
 ): GroomCoordinateTransformer {
+  const sourceFrame = sanitizeSourceMeshFrame(options.sourceMeshFrame);
+  if (sourceFrame) {
+    return createSourceMeshCoordinateTransformer(
+      coordinateSpace,
+      volume,
+      rawExportTransform,
+      sourceFrame,
+      options.importFrame ?? DEFAULT_TARGET_IMPORT_FRAME
+    );
+  }
+
   const exportTransform = sanitizeGroomExportTransform(rawExportTransform);
   const { scale, offsetXCm, offsetYCm, offsetZCm } = exportTransform;
   const isIdentity = isIdentityGroomExportTransform(exportTransform);
@@ -368,29 +442,8 @@ export function createCoordinateTransformer(
   const metersPerNormalizedUnit = 0.074 / faceUnit;
   const baseCmPerNormalizedUnit = metersPerNormalizedUnit * 100;
 
-  const pivotX = volume ? volume.semantics.noseTip[0] : 0;
-  const pivotY = volume
-    ? volume.semantics.chinY - volume.semantics.faceUnit * 0.28
-    : 0.25;
-  const pivotZ = volume ? volume.semantics.craniumCenter[2] : 0;
-
-  const cranCx = volume ? volume.semantics.craniumCenter[0] : 0;
-  const cranCy = volume ? volume.semantics.craniumCenter[1] : 1.05;
-  const cranCz = volume ? volume.semantics.craniumCenter[2] : 0;
-
-  const computeSphericalRootUV = (
-    x: number,
-    y: number,
-    z: number
-  ): [number, number] => {
-    const dx = x - cranCx;
-    const dy = y - cranCy;
-    const dz = z - cranCz;
-    const r = Math.hypot(dx, dy, dz) || 1;
-    const u = 0.5 + Math.atan2(dx, dz) / (Math.PI * 2);
-    const v = 0.5 + Math.asin(Math.max(-1, Math.min(1, dy / r))) / Math.PI;
-    return [round5(u), round5(v)];
-  };
+  const [pivotX, pivotY, pivotZ] = resolveAnatomicalNeckPivot(volume);
+  const computeSphericalRootUV = createSphericalRootUVSampler(volume);
 
   // Canonical UE5 Z-Up centimeters (+X Forward/Nose, +Y Character Right, +Z Up from Z = 150 cm neck pivot)
   const transformPointToUE5Cm = (
@@ -441,6 +494,7 @@ export function createCoordinateTransformer(
       baseCmPerNormalizedUnit,
       pivotThree: [pivotX, pivotY, pivotZ],
       exportTransform,
+      unfittedFrame: 'metaHumanApprox',
       computeSphericalRootUV,
     };
   }
@@ -469,6 +523,7 @@ export function createCoordinateTransformer(
       baseCmPerNormalizedUnit,
       pivotThree: [pivotX, pivotY, pivotZ],
       exportTransform,
+      unfittedFrame: 'metaHumanApprox',
       computeSphericalRootUV,
     };
   }
@@ -497,10 +552,172 @@ export function createCoordinateTransformer(
     baseCmPerNormalizedUnit,
     pivotThree: [pivotX, pivotY, pivotZ],
     exportTransform,
+    unfittedFrame: 'metaHumanApprox',
     computeSphericalRootUV,
   };
 }
 
+/** Anatomical head/neck pivot in normalized Three.js space (pivot of the shared export `scale`). */
+function resolveAnatomicalNeckPivot(
+  volume?: SegmentedHairVolume | null
+): [number, number, number] {
+  if (!volume) return [0, 0.25, 0];
+  const sem = volume.semantics;
+  return [sem.noseTip[0], sem.chinY - sem.faceUnit * 0.28, sem.craniumCenter[2]];
+}
+
+function createSphericalRootUVSampler(
+  volume?: SegmentedHairVolume | null
+): (x: number, y: number, z: number) => [number, number] {
+  const cranCx = volume ? volume.semantics.craniumCenter[0] : 0;
+  const cranCy = volume ? volume.semantics.craniumCenter[1] : 1.05;
+  const cranCz = volume ? volume.semantics.craniumCenter[2] : 0;
+  return (x, y, z) => {
+    const dx = x - cranCx;
+    const dy = y - cranCy;
+    const dz = z - cranCz;
+    const r = Math.hypot(dx, dy, dz) || 1;
+    const u = 0.5 + Math.atan2(dx, dz) / (Math.PI * 2);
+    const v = 0.5 + Math.asin(Math.max(-1, Math.min(1, dy / r))) / Math.PI;
+    return [round5(u), round5(v)];
+  };
+}
+
+/** glTF native units are meters (glTF 2.0 spec), so 1 source unit = 100 UE5 cm. */
+const SOURCE_GLTF_UNIT_TO_CM = 100;
+
+/**
+ * Unfitted placement in the source `.GLB` frame: inverts the import normalization exactly
+ * (`source = normalized / normalizationScale - normalizationOffset`, glTF meters, original origin), then maps
+ * glTF Y-up into UE5 Z-up cm with `importFrame`, exactly like fitted Target `.GLB` native coordinates:
+ * - `ue5InterchangeXZY`: `(x, y, z) -> (x, z, y) * 100`
+ * - `ue5XForwardZNegXY`: `(x, y, z) -> (z, -x, y) * 100`
+ * The shared export `scale` acts around the anatomical neck pivot and the `offset*Cm` are added in UE5 cm,
+ * so the identity transform reproduces the source mesh coordinates. Preview points stay in normalized
+ * Three.js space (the viewport frame) and are the exact normalization of the exported points.
+ */
+function createSourceMeshCoordinateTransformer(
+  coordinateSpace: GroomCoordinateSpace,
+  volume: SegmentedHairVolume | null | undefined,
+  rawExportTransform: Partial<GroomExportTransform> | null | undefined,
+  sourceFrame: SourceMeshFrame,
+  importFrame: TargetImportFrame
+): GroomCoordinateTransformer {
+  const exportTransform = sanitizeGroomExportTransform(rawExportTransform);
+  const { scale, offsetXCm, offsetYCm, offsetZCm } = exportTransform;
+  const isIdentity = isIdentityGroomExportTransform(exportTransform);
+
+  const normScale = sourceFrame.normalizationScale;
+  const [normOffX, normOffY, normOffZ] = sourceFrame.normalizationOffset;
+  const baseCmPerNormalizedUnit = SOURCE_GLTF_UNIT_TO_CM / normScale;
+  const [pivotX, pivotY, pivotZ] = resolveAnatomicalNeckPivot(volume);
+  const computeSphericalRootUV = createSphericalRootUVSampler(volume);
+  const isXForward = importFrame === 'ue5XForwardZNegXY';
+
+  // glTF Y-up vector -> UE5 Z-up vector (same units)
+  const gltfToUE5 = (
+    gx: number,
+    gy: number,
+    gz: number
+  ): [number, number, number] =>
+    isXForward ? [gz, -gx, gy] : [gx, gz, gy];
+
+  // UE5 offset (cm) expressed as a normalized Three.js delta (inverse of `gltfToUE5`, then normalized)
+  const cmToNormalized = normScale / SOURCE_GLTF_UNIT_TO_CM;
+  const offsetNormX =
+    (isXForward ? -offsetYCm : offsetXCm) * cmToNormalized;
+  const offsetNormY = offsetZCm * cmToNormalized;
+  const offsetNormZ =
+    (isXForward ? offsetXCm : offsetYCm) * cmToNormalized;
+
+  const transformPointToUE5Cm = (
+    x: number,
+    y: number,
+    z: number
+  ): [number, number, number] => {
+    // Export scale around the neck pivot (normalized space), then exact inverse normalization
+    const sx = (pivotX + (x - pivotX) * scale) / normScale - normOffX;
+    const sy = (pivotY + (y - pivotY) * scale) / normScale - normOffY;
+    const sz = (pivotZ + (z - pivotZ) * scale) / normScale - normOffZ;
+    const [ux, uy, uz] = gltfToUE5(sx, sy, sz);
+    return [
+      ux * SOURCE_GLTF_UNIT_TO_CM + offsetXCm,
+      uy * SOURCE_GLTF_UNIT_TO_CM + offsetYCm,
+      uz * SOURCE_GLTF_UNIT_TO_CM + offsetZCm,
+    ];
+  };
+
+  const transformPointToThreePreview = (
+    x: number,
+    y: number,
+    z: number
+  ): [number, number, number] => {
+    if (isIdentity) {
+      return [x, y, z];
+    }
+    return [
+      pivotX + (x - pivotX) * scale + offsetNormX,
+      pivotY + (y - pivotY) * scale + offsetNormY,
+      pivotZ + (z - pivotZ) * scale + offsetNormZ,
+    ];
+  };
+
+  const shared = {
+    transformPointToUE5Cm,
+    transformPointToThreePreview,
+    baseCmPerNormalizedUnit,
+    pivotThree: [pivotX, pivotY, pivotZ] as [number, number, number],
+    exportTransform,
+    unfittedFrame: 'sourceMesh' as const,
+    sourceImportFrame: importFrame,
+    computeSphericalRootUV,
+  };
+
+  if (coordinateSpace === 'threeYUpNormalized') {
+    return {
+      ...shared,
+      transformPoint: (x, y, z) => {
+        const [tx, ty, tz] = transformPointToThreePreview(x, y, z);
+        return [round5(tx), round5(ty), round5(tz)];
+      },
+      transformVector: (vx, vy, vz) => [round5(vx), round5(vy), round5(vz)],
+      lengthScale: scale,
+      unitScaleToMeters: 1 / normScale,
+    };
+  }
+
+  if (coordinateSpace === 'ue5MetaHumanCentimeters') {
+    return {
+      ...shared,
+      transformPoint: (x, y, z) => {
+        const [ux, uy, uz] = transformPointToUE5Cm(x, y, z);
+        return [round5(ux), round5(uy), round5(uz)];
+      },
+      transformVector: (vx, vy, vz) => {
+        const [ux, uy, uz] = gltfToUE5(vx, vy, vz);
+        return [round5(ux), round5(uy), round5(uz)];
+      },
+      lengthScale: baseCmPerNormalizedUnit * scale,
+      unitScaleToMeters: 0.01,
+    };
+  }
+
+  // Upright Blender Z-up meters derived from UE5 cm exactly as the unified export contract does:
+  // (-ueY * 0.01, -ueX * 0.01, ueZ * 0.01)
+  return {
+    ...shared,
+    transformPoint: (x, y, z) => {
+      const [ux, uy, uz] = transformPointToUE5Cm(x, y, z);
+      return [round5(-uy * 0.01), round5(-ux * 0.01), round5(uz * 0.01)];
+    },
+    transformVector: (vx, vy, vz) => {
+      const [ux, uy, uz] = gltfToUE5(vx, vy, vz);
+      return [round5(-uy), round5(-ux), round5(uz)];
+    },
+    lengthScale: baseCmPerNormalizedUnit * 0.01 * scale,
+    unitScaleToMeters: 1.0,
+  };
+}
 
 /**
  * Serializes a headless `TracedStrandCloud` into `mesh2hair.curves.v3` JSON
@@ -523,6 +740,8 @@ export function serializeStrandCloudToJSON(
     targetHead?: TargetHeadSurface | null;
     referenceAnchors?: ReferenceRootAnchorSet | null;
     targetImportFrame?: TargetImportFrame;
+    /** Unfitted only (ignored with `targetHead`): export in the source `.GLB` frame (inverse normalization) */
+    sourceMeshFrame?: SourceMeshFrame | null;
     facialStrandWidth?: number;
     physicalFiberDiameterMm?: number;
     tipTaperPower?: number;
@@ -531,12 +750,16 @@ export function serializeStrandCloudToJSON(
   const cleanTransform = sanitizeGroomExportTransform(exportTransform);
   const tipTaperPower = options.tipTaperPower ?? 0.68;
   const facialStrandWidth = options.facialStrandWidth ?? 0.0042;
+  const sourceMeshFrame = options.targetHead
+    ? null
+    : (options.sourceMeshFrame ?? null);
 
   const unified = buildUnifiedGroomExportPayload(cloud, {
     volume,
     targetHead: options.targetHead,
     referenceAnchors: options.referenceAnchors,
     targetImportFrame: options.targetImportFrame,
+    sourceMeshFrame,
     allowedGroups,
     exportTransform: cleanTransform,
     baseStrandWidth,
@@ -548,7 +771,8 @@ export function serializeStrandCloudToJSON(
   const xf = createCoordinateTransformer(
     coordinateSpace,
     volume,
-    cleanTransform
+    cleanTransform,
+    { sourceMeshFrame, importFrame: unified.targetImportFrame }
   );
   const ptsCount = cloud.pointsPerStrand;
   const strands: SerializedStrandEntry[] = [];
@@ -661,11 +885,12 @@ export function serializeStrandCloudToJSON(
     generationMethod: cloud.resolvedGenerationMethod,
     exportedGroupIds: unified.exportedGroupIds,
     exportTransform: {
-      scale: round5(cleanTransform.scale),
+      // Full precision: these are the values baked into the points, needed to invert the placement exactly
+      scale: cleanTransform.scale,
       offsetCm: [
-        round5(cleanTransform.offsetXCm),
-        round5(cleanTransform.offsetYCm),
-        round5(cleanTransform.offsetZCm),
+        cleanTransform.offsetXCm,
+        cleanTransform.offsetYCm,
+        cleanTransform.offsetZCm,
       ],
       pivotZCm: unified.pivotZCm,
       axes: 'UE5_Z_UP_CM (+X Forward, +Y Right, +Z Up)',
@@ -687,7 +912,19 @@ export function serializeStrandCloudToJSON(
               ? { targetResiduals: unified.metrics.targetResiduals }
               : {}),
           }
-        : {}),
+        : {
+            unfittedFrame: xf.unfittedFrame,
+            ...(xf.sourceImportFrame
+              ? { sourceImportFrame: xf.sourceImportFrame }
+              : {}),
+            baseCmPerNormalizedUnit: xf.baseCmPerNormalizedUnit,
+            pivotNormalized: [
+              xf.pivotThree[0],
+              xf.pivotThree[1],
+              xf.pivotThree[2],
+            ],
+            pivotUE5Cm: xf.transformPointToUE5Cm(...xf.pivotThree),
+          }),
     },
     semantics: volume
       ? {
@@ -711,11 +948,11 @@ export function serializeStrandCloudToJSON(
     tipTaperPower,
     normalization: surface
       ? {
-          scale: round5(surface.normalizationScale),
+          scale: surface.normalizationScale,
           offset: [
-            round5(surface.normalizationOffset[0]),
-            round5(surface.normalizationOffset[1]),
-            round5(surface.normalizationOffset[2]),
+            surface.normalizationOffset[0],
+            surface.normalizationOffset[1],
+            surface.normalizationOffset[2],
           ],
         }
       : undefined,
@@ -737,7 +974,8 @@ export function serializeStrandCloudToBlenderOBJ(
   exportTransform?: Partial<GroomExportTransform> | null,
   targetHead?: TargetHeadSurface | null,
   targetImportFrame?: TargetImportFrame,
-  referenceAnchors?: ReferenceRootAnchorSet | null
+  referenceAnchors?: ReferenceRootAnchorSet | null,
+  sourceMeshFrame?: SourceMeshFrame | null
 ): string {
   const { pointsPerStrand } = cloud;
   const cleanTransform = sanitizeGroomExportTransform(exportTransform);
@@ -746,6 +984,7 @@ export function serializeStrandCloudToBlenderOBJ(
     targetHead,
     referenceAnchors,
     targetImportFrame,
+    sourceMeshFrame: targetHead ? null : sourceMeshFrame,
     allowedGroups,
     exportTransform: cleanTransform,
   });
@@ -777,6 +1016,13 @@ export function serializeStrandCloudToBlenderOBJ(
     `# Source: ${sourceName} | Visible Strands: ${unified.renderStrands.curveCount} | Separate Guides: ${unified.guides.curveCount} | Points/Strand: ${pointsPerStrand}`,
     `# Coordinate Space: ${coordinateSpace} (Blender: File -> Import -> Wavefront .obj, Forward: -Y, Up: Z, then Object -> Convert -> Curve)`,
     `# UE5 Export Transform (Z-Up cm): scale=${round5(cleanTransform.scale)}, offsetCm=[${round5(cleanTransform.offsetXCm)}, ${round5(cleanTransform.offsetYCm)}, ${round5(cleanTransform.offsetZCm)}] (+X Fwd, +Y Right, +Z Up)`,
+    `# Placement: ${
+      targetHead
+        ? `fitted to Target GLB ${targetHead.name} (frame=${unified.targetImportFrame})`
+        : unified.unfittedFrame === 'sourceMesh'
+          ? `source mesh coordinates (glTF meters, frame=${unified.targetImportFrame})`
+          : 'approximate MetaHuman scale (unfitted heuristic)'
+    }`,
     '',
   ];
 
@@ -841,7 +1087,8 @@ export function buildBlenderMetaHumanPythonScript(
   abcFilename: string,
   locale: 'en' | 'ru' = 'en',
   allowedGroups?: GroomExportFilter | readonly number[] | null,
-  exportTransform?: Partial<GroomExportTransform> | null
+  exportTransform?: Partial<GroomExportTransform> | null,
+  unfittedFrame?: UnfittedExportFrame | null
 ): string {
   const isRu = locale === 'ru';
   const allowedGroupIds = resolveExportGroupIdList(allowedGroups);
@@ -849,7 +1096,14 @@ export function buildBlenderMetaHumanPythonScript(
     .map((id) => `${id}:${GROOM_GROUP_NAMES[id] ?? id}`)
     .join(', ');
   const cleanTransform = sanitizeGroomExportTransform(exportTransform);
-  const xfSummary = `Scale=${round5(cleanTransform.scale)}x (pivot Z=${DEFAULT_GROOM_NECK_ELEVATION_CM} cm), Offset=[X=${round5(cleanTransform.offsetXCm)}, Y=${round5(cleanTransform.offsetYCm)}, Z=${round5(cleanTransform.offsetZCm)}] cm (UE5 +X Forward, +Y Right, +Z Up)`;
+  const isSourceFrame = unfittedFrame === 'sourceMesh';
+  const xfPlacement = isSourceFrame
+    ? 'source mesh coordinates (glTF meters, original origin), pivot = anatomical neck'
+    : `pivot Z=${DEFAULT_GROOM_NECK_ELEVATION_CM} cm`;
+  const xfAxes = isSourceFrame
+    ? 'UE5 Z-up cm axes of the selected import frame'
+    : 'UE5 +X Forward, +Y Right, +Z Up';
+  const xfSummary = `Scale=${round5(cleanTransform.scale)}x (${xfPlacement}), Offset=[X=${round5(cleanTransform.offsetXCm)}, Y=${round5(cleanTransform.offsetYCm)}, Z=${round5(cleanTransform.offsetZCm)}] cm (${xfAxes})`;
 
   const headerDoc = isRu
     ? `Инструкция по запуску в Blender 3.6 / 4.x+:
@@ -1030,7 +1284,29 @@ def resolve_input_json_path():
     )
 
 
-def decode_point_to_upright_blender_m_and_ue5_cm(px, py, pz, coord_space, unit_to_m, target_import_frame=None):
+def resolve_source_frame(doc):
+    """
+    Unfitted "Source mesh" documents in threeYUpNormalized hold normalized viewport points: returns the source
+    .GLB normalization (normalized = scale * (source + offset)) and import axes needed to restore them, else None.
+    """
+    if doc.get("coordinateSpace") != "threeYUpNormalized":
+        return None
+    xf_doc = doc.get("exportTransform") or {}
+    norm = doc.get("normalization") or {}
+    if xf_doc.get("unfittedFrame") != "sourceMesh" or "scale" not in norm or "offset" not in norm:
+        return None
+    scale = float(norm["scale"])
+    offset = [float(v) for v in norm["offset"]]
+    if scale <= 0.0 or len(offset) != 3:
+        return None
+    return {
+        "scale": scale,
+        "offset": offset,
+        "import_frame": xf_doc.get("sourceImportFrame", "ue5InterchangeXZY"),
+    }
+
+
+def decode_point_to_upright_blender_m_and_ue5_cm(px, py, pz, coord_space, unit_to_m, target_import_frame=None, source_frame=None):
     """
     Returns:
       - upright_bl_m: (bl_x, bl_y, bl_z) upright in Blender Z-Up meters (+X char-left, -Y forward, +Z up)
@@ -1042,6 +1318,19 @@ def decode_point_to_upright_blender_m_and_ue5_cm(px, py, pz, coord_space, unit_t
     if coord_space == "blenderZUpMeters":
         bl_x, bl_y, bl_z = px, py, pz
         return (bl_x, bl_y, bl_z), (-bl_y * 100.0, -bl_x * 100.0, bl_z * 100.0)
+    if source_frame is not None:
+        # Source mesh placement: undo the import normalization (glTF meters, original origin), then map the
+        # selected import axes into UE5 cm exactly like the Direct .ABC export
+        s = source_frame["scale"]
+        ox, oy, oz = source_frame["offset"]
+        gx = px / s - ox
+        gy = py / s - oy
+        gz = pz / s - oz
+        if source_frame["import_frame"] == "ue5XForwardZNegXY":
+            ue_x, ue_y, ue_z = gz * 100.0, -gx * 100.0, gy * 100.0
+        else:
+            ue_x, ue_y, ue_z = gx * 100.0, gz * 100.0, gy * 100.0
+        return (-ue_y * 0.01, -ue_x * 0.01, ue_z * 0.01), (ue_x, ue_y, ue_z)
     # threeYUpNormalized / glTF Y-up (+X char-left, +Y up, +Z forward)
     scale_m = unit_to_m if unit_to_m > 0.0 else 1.0
     if target_import_frame == "ue5InterchangeXZY":
@@ -1066,7 +1355,7 @@ def resolve_root_width_cm(entry, coord_space, unit_to_m):
     return raw_w * (unit_to_m if unit_to_m > 0.0 else 1.0) * 100.0
 
 
-def build_hair_curves_object(obj_name, entries, pts_per_strand, coord_space, unit_to_m, doc_taper_power=0.68, target_head_obj=None, target_import_frame=None):
+def build_hair_curves_object(obj_name, entries, pts_per_strand, coord_space, unit_to_m, doc_taper_power=0.68, target_head_obj=None, target_import_frame=None, source_frame=None):
     curve_data = bpy.data.hair_curves.new(name=obj_name)
     strand_count = len(entries)
     curve_data.add_curves([pts_per_strand] * strand_count)
@@ -1099,6 +1388,7 @@ def build_hair_curves_object(obj_name, entries, pts_per_strand, coord_space, uni
                 coord_space,
                 unit_to_m,
                 target_import_frame=target_import_frame,
+                source_frame=source_frame,
             )
             upright_bl_co.extend([bl_x, bl_y, bl_z])
             # Blender's C++ AbcCurveWriter applies copy_yup_from_zup(x, y, z) -> (x, z, -y).
@@ -1193,6 +1483,7 @@ def main():
 
     xf_doc = doc.get("exportTransform") or {}
     target_import_frame = xf_doc.get("targetImportFrame")
+    source_frame = resolve_source_frame(doc)
     xf_info = f"scale={xf_doc.get('scale', 1.0)}x, offsetCm={xf_doc.get('offsetCm', [0, 0, 0])}"
 
     _, win, scene, view_layer, _ = _resolve_blender_context_handles()
@@ -1228,6 +1519,7 @@ def main():
             doc_taper_power=doc_taper_power,
             target_head_obj=target_head,
             target_import_frame=target_import_frame,
+            source_frame=source_frame,
         )
         created_records.append(rec)
     else:
@@ -1246,6 +1538,7 @@ def main():
                 doc_taper_power=doc_taper_power,
                 target_head_obj=target_head,
                 target_import_frame=target_import_frame,
+                source_frame=source_frame,
             )
             created_records.append(rec)
 

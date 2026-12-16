@@ -1,6 +1,7 @@
 import type * as THREE from 'three';
 import type {
   ChaosPhysicsConfig,
+  DetectedHeadArchetype,
   GroomCoordinateSpace,
   GroomExportBoundsCm,
   GroomExportFilter,
@@ -10,6 +11,7 @@ import type {
   GroomSculptConfig,
   GroomSculptToolId,
   HairRootPoint,
+  HeadArchetypeEvidence,
   HairShaderConfig,
   HairStylePresetId,
   ManualTriangleZoneCode,
@@ -27,6 +29,7 @@ import type {
   StrandSculptSnapshot,
   TargetImportFrame,
   TopologyCompatibilityResult,
+  UnfittedExportFrame,
 } from './mesh2hair';
 
 export type WizardStepId =
@@ -161,8 +164,9 @@ export interface HairStats {
   hasSculptEdits: boolean;
   generatedTriangles: number;
   hasChromaKeyHead: boolean;
-  detectedArchetype: 'female' | 'male';
-  resolvedArchetype: 'female' | 'male';
+  detectedArchetype: DetectedHeadArchetype;
+  resolvedArchetype: DetectedHeadArchetype;
+  archetypeEvidence: HeadArchetypeEvidence;
   resolvedHairstyle: ResolvedHairstyleType;
   resolvedFacialHair: ResolvedFacialHairMode;
   detectedHairstyle: ResolvedHairstyleType;
@@ -289,6 +293,9 @@ export interface Mesh2HairPluginController {
   getTargetHeadSummary(): TargetHeadSummary | null;
   setTargetImportFrame(frame: TargetImportFrame): void;
   getTargetImportFrame(): TargetImportFrame;
+  /** Placement of unfitted exports: approximate MetaHuman scale (default) or the source `.GLB` frame */
+  setUnfittedExportFrame(frame: UnfittedExportFrame): void;
+  getUnfittedExportFrame(): UnfittedExportFrame;
   setExportPreview(config: ExportPreviewConfig): void;
   getExportBoundsCm(
     exportFilter?: GroomExportFilter | readonly number[] | null,

@@ -2,9 +2,11 @@ import * as THREE from 'three';
 import type {
   AnalyzedSurface,
   CharacterHeadArchetype,
+  DetectedHeadArchetype,
   FacialHairSemanticMode,
   FacialSemanticAnalysis,
   HairstyleSemanticType,
+  HeadArchetypeEvidence,
   ResolvedFacialHairMode,
   ResolvedHairstyleType,
   SegmentationConfig,
@@ -64,6 +66,49 @@ function resolveZoneToggle(
 }
 
 /**
+ * Optional non-melanin rigid accessory keying (e.g. cyan/blue/violet hair cuffs & ties), shared by
+ * the Stage 3a classifier and the Stage 3 segmenter. A non-skin triangle is an accessory when its
+ * `accessoryScore` reaches `threshold` and keying is `active`: enabled, and accessory candidates stay
+ * a minority (natural melanin hair > 55% of non-skin area), which protects 100%-cyan stylized wigs.
+ */
+export function resolveAccessoryKeying(
+  surface: AnalyzedSurface,
+  config: SegmentationConfig,
+  chromaActive: boolean
+): { threshold: number; active: boolean } {
+  const { samples, totalTriangles } = surface;
+  const threshold = THREE.MathUtils.clamp(
+    config.accessoryThreshold ?? 0.16,
+    0.04,
+    0.85
+  );
+  const wantAccessoryKey =
+    (config.useAccessoryKey ?? true) &&
+    (config.accessoryThreshold ?? 0.16) > 0.005;
+  let melaninHairAreaPre = 0;
+  let candidateAccessoryAreaPre = 0;
+  if (wantAccessoryKey) {
+    for (let t = 0; t < totalTriangles; t++) {
+      const s = samples[t];
+      if (s.area < 1e-9) continue;
+      if (chromaActive && s.greenScore > config.chromaThreshold) continue;
+      if ((s.accessoryScore ?? 0) >= threshold) {
+        candidateAccessoryAreaPre += s.area;
+      } else {
+        melaninHairAreaPre += s.area;
+      }
+    }
+  }
+  const active =
+    wantAccessoryKey &&
+    candidateAccessoryAreaPre > 1e-7 &&
+    melaninHairAreaPre > 1e-6 &&
+    candidateAccessoryAreaPre <
+      0.45 * (melaninHairAreaPre + candidateAccessoryAreaPre);
+  return { threshold, active };
+}
+
+/**
  * Stage 3a: Anatomical Facial Landmark Solver & 5-Zone Auto-Heuristic Semantic Classifier.
  *
  * Detects and resolves all 5 Unreal Engine / MetaHuman Groom Volumes:
@@ -75,9 +120,14 @@ function resolveZoneToggle(
  */
 export function analyzeHairSemantics(
   surface: AnalyzedSurface,
-  config: SegmentationConfig
+  config: SegmentationConfig,
+  options: {
+    /** Accessory keying already resolved by the caller (Stage 3), to skip a second pass. */
+    accessoryKeying?: { threshold: number; active: boolean };
+  } = {}
 ): FacialSemanticAnalysis {
-  const { samples, totalTriangles, boundsMin, boundsMax, center } = surface;
+  const { samples, totalTriangles, boundsMin, boundsMax, center, rawPositions, triRawIndices } =
+    surface;
   const { characterArchetype, hairstyleType, facialHairMode, useChromaKey } =
     resolveRequestedSemantics(config);
 
@@ -567,6 +617,12 @@ export function analyzeHairSemantics(
   // 4. Measure 5 Semantic Volumes (Head Hair, Mustache, Sculpted Beard, Textured Stubble, Eyebrows)
   let scalpHairArea = 0;
   let drapedBelowChinArea = 0;
+  // Draped surface behind or beside the head (excludes the front-central band, where a long
+  // beard or a collar would sit, and keyed accessories), and the lowest vertex it reaches.
+  let drapedBehindOrBesideArea = 0;
+  let lowestDrapedBehindOrBesideY = Infinity;
+  const accessoryKeying =
+    options.accessoryKeying ?? resolveAccessoryKeying(surface, config, chromaActive);
   let centralMustacheArea = 0;
   let philtrumMustacheArea = 0;
   let sculptedChinBeardArea = 0;
@@ -676,6 +732,22 @@ export function analyzeHairSemantics(
       // Already counted in paintedEyebrowArea
     } else if (s.py < chinY - faceUnit * 0.18) {
       drapedBelowChinArea += s.area;
+      const isKeyedAccessory =
+        accessoryKeying.active &&
+        (s.accessoryScore ?? 0) >= accessoryKeying.threshold;
+      if (!isKeyedAccessory && (s.pz < craniumCz || absDx > faceUnit * 0.5)) {
+        drapedBehindOrBesideArea += s.area;
+        // Lowest vertex, not the centroid: the bounds come from vertices, and a coarse
+        // bottom row of triangles has its centroids well above the cut it touches.
+        const lowestVertexY = Math.min(
+          rawPositions[triRawIndices[t * 3] * 3 + 1],
+          rawPositions[triRawIndices[t * 3 + 1] * 3 + 1],
+          rawPositions[triRawIndices[t * 3 + 2] * 3 + 1]
+        );
+        if (lowestVertexY < lowestDrapedBehindOrBesideY) {
+          lowestDrapedBehindOrBesideY = lowestVertexY;
+        }
+      }
     } else {
       scalpHairArea += s.area;
     }
@@ -695,18 +767,31 @@ export function analyzeHairSemantics(
       centralMustacheArea +
       sculptedChinBeardArea
   );
-  if (scalpHairArea + drapedBelowChinArea < totalHairRef * 0.08) {
-    detectedHairstyle = 'none';
-  } else if (
+  // A bust cut off shortly below the chin leaves little room for draped hair, so the area
+  // ratios below can miss long hair (head + hair busts with no shoulders). Hair hanging behind
+  // or beside the head down to the bottom cut of the bust continues past it, so it is long.
+  const bustDepthBelowChin = chinY - boundsMin.y;
+  const longHairByArea =
     drapedBelowChinArea / Math.max(1e-6, scalpHairArea + drapedBelowChinArea) >
       0.13 ||
-    (chinY - boundsMin.y > faceUnit * 1.15 &&
-      drapedBelowChinArea > totalHairRef * 0.04)
-  ) {
+    (bustDepthBelowChin > faceUnit * 1.15 &&
+      drapedBelowChinArea > totalHairRef * 0.04);
+  const hairHangsToBustCut =
+    bustDepthBelowChin >= faceUnit * 0.6 &&
+    lowestDrapedBehindOrBesideY <= boundsMin.y + faceUnit * 0.1 &&
+    drapedBehindOrBesideArea > totalHairRef * 0.04;
+  if (scalpHairArea + drapedBelowChinArea < totalHairRef * 0.08) {
+    detectedHairstyle = 'none';
+  } else if (longHairByArea || hairHangsToBustCut) {
     detectedHairstyle = 'longFemale';
   } else {
     detectedHairstyle = 'shortMedium';
   }
+  // The stubble and eyebrow suppression below stays tied to the area-ratio rules it was tuned
+  // with. Hair found only by the bust-cut rule hangs behind or beside the head, so the face
+  // zones keep their own evidence (and stubble still points to male).
+  const suppressFaceZonesForLongHair =
+    detectedHairstyle === 'longFemale' && longHairByArea;
 
   // Heuristic 2: 5-Zone Facial Hair & Stubble Detection
   let hasMustache = false;
@@ -735,12 +820,12 @@ export function analyzeHairSemantics(
     // Stubble is present when the lower jaw has dark textured streaks reducing median greenScore < 68% of bare forehead green!
     hasStubble =
       !hasBeard &&
-      detectedHairstyle !== 'longFemale' &&
+      !suppressFaceZonesForLongHair &&
       paintedStubbleArea > stubbleRefUnit &&
       jawGreenMedian < skinGreenBaseline * 0.68;
 
     hasEyebrows =
-      detectedHairstyle !== 'longFemale' && paintedEyebrowArea > browRefUnit;
+      !suppressFaceZonesForLongHair && paintedEyebrowArea > browRefUnit;
   }
 
   let detectedFacialHair: ResolvedFacialHairMode = 'none';
@@ -752,15 +837,23 @@ export function analyzeHairSemantics(
     detectedFacialHair = 'beardOnly';
   }
 
-  const detectedArchetype: 'female' | 'male' =
-    detectedHairstyle === 'longFemale' &&
-    !hasMustache &&
-    !hasBeard &&
-    !hasStubble
-      ? 'female'
-      : 'male';
+  // Facial hair points to male and long draped hair without facial hair to female. With neither
+  // cue the archetype stays undetermined instead of defaulting to male (short hair alone does
+  // not tell, and a missed long-hair detection must not turn a female head into a male one).
+  const archetypeEvidence: HeadArchetypeEvidence =
+    hasMustache || hasBeard || hasStubble
+      ? 'facialHair'
+      : detectedHairstyle === 'longFemale'
+        ? 'longHair'
+        : 'none';
+  const detectedArchetype: DetectedHeadArchetype =
+    archetypeEvidence === 'facialHair'
+      ? 'male'
+      : archetypeEvidence === 'longHair'
+        ? 'female'
+        : 'undetermined';
 
-  const resolvedArchetype: 'female' | 'male' =
+  const resolvedArchetype: DetectedHeadArchetype =
     characterArchetype === 'auto' ? detectedArchetype : characterArchetype;
 
   // Resolve Hairstyle Type (respecting characterArchetype if hairstyleType is 'auto')
@@ -822,6 +915,15 @@ export function analyzeHairSemantics(
     resolvedHairstyle =
       resolvedArchetype === 'female' ? 'longFemale' : 'shortMedium';
   }
+
+  // The resolved long profile comes only from the Auto bust-cut rule (not from the area-ratio
+  // rules nor a manual choice): Stage 3 then keeps its short-hair face-zone behavior.
+  const longHairFromBustCutOnly =
+    resolvedHairstyle === 'longFemale' &&
+    hairstyleType === 'auto' &&
+    characterArchetype === 'auto' &&
+    detectedHairstyle === 'longFemale' &&
+    !longHairByArea;
 
   let resolvedFacialHair: ResolvedFacialHairMode = 'none';
   if (resolvedZones.mustache && resolvedZones.beard) {
@@ -932,6 +1034,8 @@ export function analyzeHairSemantics(
     detectedFacialHair,
     detectedArchetype,
     resolvedArchetype,
+    archetypeEvidence,
+    longHairFromBustCutOnly,
     detectedZones,
     resolvedZones,
     skinGreenBaseline,

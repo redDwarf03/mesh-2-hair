@@ -25,6 +25,18 @@ export type ResolvedHairstyleType = 'longFemale' | 'shortMedium' | 'none';
 export type CharacterHeadArchetype = 'auto' | 'female' | 'male';
 
 /**
+ * Head archetype resolved by Step 2. With `characterArchetype: 'auto'` it is `undetermined`
+ * when neither facial hair nor long draped hair decides it, rather than defaulting to male.
+ */
+export type DetectedHeadArchetype = 'female' | 'male' | 'undetermined';
+
+/**
+ * The cue the Auto archetype rests on: detected facial hair (male), long draped head hair
+ * without facial hair (female), or neither (`undetermined`).
+ */
+export type HeadArchetypeEvidence = 'facialHair' | 'longHair' | 'none';
+
+/**
  * Legacy combined facial hair mode kept for full backward compatibility,
  * now augmented with fine-grained 5-zone semantic switches (`SemanticZoneToggle`).
  */
@@ -100,6 +112,23 @@ export type GroomCoordinateSpace =
  * - `'ue5XForwardZNegXY'`: X-Forward / MetaHuman skeletal rig `(x, y, z) -> (z, -x, y) * toCm`.
  */
 export type TargetImportFrame = 'ue5InterchangeXZY' | 'ue5XForwardZNegXY';
+
+/**
+ * Placement of an unfitted groom export (no Target `.GLB` loaded):
+ * - `'metaHumanApprox'` (default): heuristic MetaHuman calibration (`faceUnit`-based scale, neck pivot at `Z = 150 cm`).
+ * - `'sourceMesh'`: exact inverse of the source `.GLB` normalization, so curves keep the uploaded mesh's
+ *   units (glTF meters), axes and origin, mapped into the export space with the selected `TargetImportFrame`.
+ */
+export type UnfittedExportFrame = 'metaHumanApprox' | 'sourceMesh';
+
+/**
+ * Source `.GLB` normalization applied on import: `normalized = scale * (source + offset)`.
+ * Matches `AnalyzedSurface.normalizationScale` / `normalizationOffset`.
+ */
+export interface SourceMeshFrame {
+  normalizationScale: number;
+  normalizationOffset: [number, number, number];
+}
 
 /**
  * Stage 1 & 2 Surface Sample extracted per source mesh triangle.
@@ -221,8 +250,15 @@ export interface FacialSemanticAnalysis {
   resolvedFacialHair: ResolvedFacialHairMode;
   detectedHairstyle: ResolvedHairstyleType;
   detectedFacialHair: ResolvedFacialHairMode;
-  detectedArchetype: 'female' | 'male';
-  resolvedArchetype: 'female' | 'male';
+  detectedArchetype: DetectedHeadArchetype;
+  resolvedArchetype: DetectedHeadArchetype;
+  archetypeEvidence: HeadArchetypeEvidence;
+  /**
+   * `resolvedHairstyle` is `longFemale` only because Auto detection found hair hanging behind or
+   * beside the head down to the bottom cut of a short bust (not by the area-ratio rules, nor by a
+   * manual choice). Face zones then keep the behavior they have under short hair.
+   */
+  longHairFromBustCutOnly: boolean;
   detectedZones: SemanticZonePresenceFlags;
   resolvedZones: SemanticZonePresenceFlags;
   skinGreenBaseline: number;

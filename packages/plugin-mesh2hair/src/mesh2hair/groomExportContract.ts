@@ -22,8 +22,10 @@ import type {
   GroomExportTransform,
   ReferenceRootAnchorSet,
   SegmentedHairVolume,
+  SourceMeshFrame,
   TargetImportFrame,
   TracedStrandCloud,
+  UnfittedExportFrame,
 } from './types';
 
 /** Default Target `.GLB` import frame matching UE 5.8 Interchange GLB importer `(x, y, z) -> (x, z, y)` */
@@ -96,6 +98,8 @@ export interface UnifiedGroomExportPayload {
   exportedGroupIds: number[];
   exportTransform: GroomExportTransform;
   targetImportFrame: TargetImportFrame;
+  /** Placement applied when no Target `.GLB` is fitted (`null` when fitted) */
+  unfittedFrame: UnfittedExportFrame | null;
   pivotZCm: number;
   tipTaperPower: number;
   guides: UnifiedGroomCurveSet;
@@ -111,6 +115,11 @@ export interface UnifiedGroomExportOptions {
   /** Baked Reference `LOD0` triangle + barycentric root anchors (`metahuman-head.glb` -> compatible MetaHuman transfer) */
   referenceAnchors?: ReferenceRootAnchorSet | null;
   targetImportFrame?: TargetImportFrame;
+  /**
+   * Unfitted exports only (ignored when `targetHead` is set): source `.GLB` normalization to invert, so curves
+   * keep the uploaded mesh's units, axes (`targetImportFrame`) and origin instead of the MetaHuman heuristic.
+   */
+  sourceMeshFrame?: SourceMeshFrame | null;
   allowedGroups?: GroomExportFilter | readonly number[] | null;
   exportTransform?: Partial<GroomExportTransform> | null;
   baseStrandWidth?: number;
@@ -269,7 +278,11 @@ export function buildUnifiedGroomExportPayload(
   const xf = createCoordinateTransformer(
     'ue5MetaHumanCentimeters',
     options.volume,
-    cleanTransform
+    cleanTransform,
+    {
+      sourceMeshFrame: fittedTarget ? null : options.sourceMeshFrame,
+      importFrame: targetImportFrame,
+    }
   );
 
   // Intrinsic biological fiber caliber in cm (explicitly controlled by physicalFiberDiameterMm & user exportTransform.scale, decoupled from stylized V-Lock card width)
@@ -500,9 +513,11 @@ export function buildUnifiedGroomExportPayload(
 
   const pivotZCm = fittedTarget
     ? Math.round(targetHead!.neckPivot[1] * fittedTarget.nativeToCm * 100) / 100
-    : Math.round(
-        (DEFAULT_GROOM_NECK_ELEVATION_CM + cleanTransform.offsetZCm) * 100
-      ) / 100;
+    : xf.unfittedFrame === 'sourceMesh'
+      ? Math.round(xf.transformPointToUE5Cm(...xf.pivotThree)[2] * 100) / 100
+      : Math.round(
+          (DEFAULT_GROOM_NECK_ELEVATION_CM + cleanTransform.offsetZCm) * 100
+        ) / 100;
 
   const boundsUE5Cm: GroomExportBoundsCm = {
     minX: Math.round(minX * 100) / 100,
@@ -558,6 +573,7 @@ export function buildUnifiedGroomExportPayload(
     exportedGroupIds,
     exportTransform: cleanTransform,
     targetImportFrame,
+    unfittedFrame: fittedTarget ? null : xf.unfittedFrame,
     pivotZCm,
     tipTaperPower,
     guides,

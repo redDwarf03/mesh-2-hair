@@ -5,6 +5,7 @@ import {
   createGroomExportFilter,
   sanitizeGroomExportTransform,
   sanitizeReferenceOverlayAdjustment,
+  sanitizeUnfittedExportFrame,
   type GroomCoordinateSpace,
   type GroomExportFilter,
   type GroomExportTransform,
@@ -13,6 +14,7 @@ import {
   type ReferenceOverlayAdjustment,
   type SerializedReferenceRootAnchorSet,
   type TargetImportFrame,
+  type UnfittedExportFrame,
 } from './mesh2hair';
 import type { ExampleModelId, ExportDestinationId } from './types';
 
@@ -30,6 +32,8 @@ export interface Mesh2HairProjectFileV1 {
   exportFilter: GroomExportFilter;
   exportTransform: GroomExportTransform;
   targetImportFrame: TargetImportFrame;
+  /** Placement of unfitted exports (absent in older project files: `'metaHumanApprox'`) */
+  unfittedExportFrame: UnfittedExportFrame;
   referenceOverlayAdjustment: ReferenceOverlayAdjustment;
   referenceAnchors: SerializedReferenceRootAnchorSet | null;
 }
@@ -66,6 +70,7 @@ export function createProjectDocumentV1(input: {
   exportFilter: GroomExportFilter;
   exportTransform: Partial<GroomExportTransform> | null;
   targetImportFrame: TargetImportFrame;
+  unfittedExportFrame?: UnfittedExportFrame;
   referenceOverlayAdjustment: Partial<ReferenceOverlayAdjustment> | null;
   referenceAnchors: SerializedReferenceRootAnchorSet | null;
 }): Mesh2HairProjectFileV1 {
@@ -97,6 +102,7 @@ export function createProjectDocumentV1(input: {
       input.exportTransform ?? createDefaultGroomExportTransform()
     ),
     targetImportFrame: input.targetImportFrame,
+    unfittedExportFrame: sanitizeUnfittedExportFrame(input.unfittedExportFrame),
     referenceOverlayAdjustment: sanitizeReferenceOverlayAdjustment(
       input.referenceOverlayAdjustment ??
         createDefaultReferenceOverlayAdjustment()
@@ -149,6 +155,10 @@ export function parseProjectFromJsonString(
     raw.targetImportFrame === 'ue5XForwardZNegXY' || String(raw.targetImportFrame) === 'ue5XForwardZUp'
     ? 'ue5XForwardZNegXY' : 'ue5InterchangeXZY';
 
+  const unfittedExportFrame: UnfittedExportFrame = sanitizeUnfittedExportFrame(
+    raw.unfittedExportFrame
+  );
+
   const exportFilter: GroomExportFilter =
     raw.exportFilter && typeof raw.exportFilter === 'object'
       ? {
@@ -193,6 +203,7 @@ export function parseProjectFromJsonString(
     exportFilter,
     exportTransform: sanitizeGroomExportTransform(raw.exportTransform),
     targetImportFrame,
+    unfittedExportFrame,
     referenceOverlayAdjustment: sanitizeReferenceOverlayAdjustment(
       raw.referenceOverlayAdjustment
     ),

@@ -53,6 +53,7 @@ import {
   type SemanticZoneToggle,
   type TargetImportFrame,
   type TopologyCompatibilityResult,
+  type UnfittedExportFrame,
 } from '../mesh2hair';
 import type {
   ExampleModelId,
@@ -92,6 +93,7 @@ interface PropertiesSidebarProps {
   targetFitFailureKind: TargetFitFailureKind;
   failedTargetName: string | null;
   targetImportFrame: TargetImportFrame;
+  unfittedExportFrame: UnfittedExportFrame;
   physicalExportMetrics: GroomPhysicalExportMetrics | null;
   activePreset: HairStylePresetId;
   activeExample: ExampleModelId | null;
@@ -140,6 +142,7 @@ interface PropertiesSidebarProps {
   onClearTargetHead: () => void;
   onRefreshTargetFit: () => void;
   onChangeTargetImportFrame: (frame: TargetImportFrame) => void;
+  onChangeUnfittedExportFrame: (frame: UnfittedExportFrame) => void;
   onChangeExportSpace: (space: GroomCoordinateSpace) => void;
   onChangeExportFilter: (filter: GroomExportFilter) => void;
   onChangeExportTransform: (next: GroomExportTransform) => void;
@@ -289,6 +292,7 @@ export function PropertiesSidebar({
   targetFitFailureKind,
   failedTargetName,
   targetImportFrame,
+  unfittedExportFrame,
   physicalExportMetrics,
   activePreset,
   activeExample,
@@ -332,6 +336,7 @@ export function PropertiesSidebar({
   onClearTargetHead,
   onRefreshTargetFit,
   onChangeTargetImportFrame,
+  onChangeUnfittedExportFrame,
   onChangeExportSpace,
   onChangeExportFilter,
   onChangeExportTransform,
@@ -527,6 +532,12 @@ export function PropertiesSidebar({
       });
   };
 
+  // Offsets move curves along the import frame's UE5 axes when exporting in a GLB's own frame
+  // (fitted Target, or unfitted Source mesh): with UE 5.8 Interchange (x, y, z) -> (x, z, y), UE5 X / Y are
+  // glTF +X (left ear) / +Z (nose), not forward / right as in the canonical MetaHuman placement.
+  const isInterchangeOffsetAxes =
+    (Boolean(targetHeadSummary) || unfittedExportFrame === 'sourceMesh') &&
+    targetImportFrame === 'ue5InterchangeXZY';
   const isExportTransformDefault =
     Math.abs(exportTransform.scale - 1) < 1e-4 &&
     Math.abs(exportTransform.offsetXCm) < 1e-4 &&
@@ -987,14 +998,28 @@ export function PropertiesSidebar({
                   {t.sidebar.step2.archetypeTitle}
                 </h3>
                 {stats && (
-                  <span className="text-[11px] text-[#9aa1ae]">
+                  <span
+                    className={`text-[11px] ${
+                      stats.detectedArchetype === 'undetermined'
+                        ? 'text-[#d6a266]'
+                        : 'text-[#9aa1ae]'
+                    }`}
+                    title={t.sidebar.step2.archetypeEvidence[stats.archetypeEvidence]}
+                  >
                     {t.sidebar.step2.autoPrefix}{' '}
                     {stats.detectedArchetype === 'female'
                       ? t.sidebar.step2.femaleHead
-                      : t.sidebar.step2.maleHead}
+                      : stats.detectedArchetype === 'male'
+                        ? t.sidebar.step2.maleHead
+                        : t.sidebar.step2.undeterminedHead}
                   </span>
                 )}
               </div>
+              {stats && (
+                <p className="-mt-1.5 text-[11px] leading-snug text-[#8e96a4]">
+                  {t.sidebar.step2.archetypeEvidence[stats.archetypeEvidence]}
+                </p>
+              )}
 
               <div className="grid grid-cols-3 gap-1 p-1 bg-[#111317] rounded-md">
                 {archetypeOptions.map((opt) => {
@@ -3290,7 +3315,9 @@ export function PropertiesSidebar({
                 {targetFitStatus === 'unfitted' && (
                   <>
                     <span className="text-[#d6a266] font-medium truncate">
-                      {t.sidebar.exportStep.unfittedStatus}
+                      {unfittedExportFrame === 'sourceMesh'
+                        ? t.sidebar.exportStep.unfittedSourceStatus
+                        : t.sidebar.exportStep.unfittedStatus}
                     </span>
                     <button
                       type="button"
@@ -3465,9 +3492,44 @@ export function PropertiesSidebar({
               )}
 
               {targetFitStatus === 'unfitted' && matchingExportCurves > 0 && (
-                <p className="text-[11px] leading-relaxed text-[#9aa1ae]">
-                  {t.sidebar.exportStep.unfittedDetail}
-                </p>
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-[11px] text-[#9aa1ae]">
+                    {t.sidebar.exportStep.unfittedFrameLabel}
+                  </span>
+                  <div className="flex items-center gap-1 p-1 bg-[#111317] rounded-md">
+                    {(
+                      [
+                        {
+                          id: 'metaHumanApprox',
+                          label: t.sidebar.exportStep.unfittedFrameMetaHuman,
+                        },
+                        {
+                          id: 'sourceMesh',
+                          label: t.sidebar.exportStep.unfittedFrameSource,
+                        },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={unfittedExportFrame === opt.id}
+                        onClick={() => onChangeUnfittedExportFrame(opt.id)}
+                        className={`flex-1 py-1 px-2 text-center text-[11px] font-medium rounded transition-colors whitespace-nowrap truncate cursor-pointer ${
+                          unfittedExportFrame === opt.id
+                            ? 'bg-[#2a2f3a] text-white'
+                            : 'text-[#8e96a4] hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-[#9aa1ae]">
+                    {unfittedExportFrame === 'sourceMesh'
+                      ? t.sidebar.exportStep.unfittedSourceDetail
+                      : t.sidebar.exportStep.unfittedDetail}
+                  </p>
+                </div>
               )}
             </section>
 
@@ -3568,11 +3630,14 @@ export function PropertiesSidebar({
                     />
                   </div>
 
-                  {/* Target Import Axes & Coordinate System */}
-                  {targetHeadSummary && (
+                  {/* Target (or unfitted Source mesh) Import Axes & Coordinate System */}
+                  {(targetHeadSummary ||
+                    unfittedExportFrame === 'sourceMesh') && (
                     <div className="flex flex-col gap-1.5">
                       <span className="text-[11px] text-[#9aa1ae]">
-                        {t.sidebar.step4.targetImportFrameLabel}
+                        {targetHeadSummary
+                          ? t.sidebar.step4.targetImportFrameLabel
+                          : t.sidebar.step4.sourceImportFrameLabel}
                       </span>
                       <div className="flex items-center gap-1 p-1 bg-[#111317] rounded-md">
                         {(
@@ -3663,7 +3728,11 @@ export function PropertiesSidebar({
                       }
                     />
                     <SliderRow
-                      label={t.sidebar.step4.exportOffsetXLabel}
+                      label={
+                        isInterchangeOffsetAxes
+                          ? t.sidebar.step4.exportOffsetXLabelInterchange
+                          : t.sidebar.step4.exportOffsetXLabel
+                      }
                       value={exportTransform.offsetXCm}
                       min={-50}
                       max={50}
@@ -3678,7 +3747,11 @@ export function PropertiesSidebar({
                       }
                     />
                     <SliderRow
-                      label={t.sidebar.step4.exportOffsetYLabel}
+                      label={
+                        isInterchangeOffsetAxes
+                          ? t.sidebar.step4.exportOffsetYLabelInterchange
+                          : t.sidebar.step4.exportOffsetYLabel
+                      }
                       value={exportTransform.offsetYCm}
                       min={-50}
                       max={50}

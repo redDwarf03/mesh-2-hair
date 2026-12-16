@@ -18,7 +18,13 @@ import {
   inspectAlembicGroomArchive,
   inspectZipArchive,
   serializeStrandCloudToAlembicBytes,
+  type SerializedHairCurveDocument,
 } from '../src/mesh2hair';
+import {
+  createProjectDocumentV1,
+  parseProjectFromJsonString,
+  serializeProjectToJsonString,
+} from '../src/projectPersistence';
 
 /**
  * Builds a deterministic chroma-keyed portrait bust reproducing the `Tripo-raw-head-hair-beard` case:
@@ -2662,6 +2668,447 @@ test(
   }
 );
 
+/** Median distance (m) from each sampled point to the nearest triangle of every mesh in `root` (world space). */
+function medianDistanceToMeshM(
+  root: THREE.Object3D,
+  points: [number, number, number][]
+): number {
+  root.updateMatrixWorld(true);
+  const tris: THREE.Triangle[] = [];
+  root.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    const pos = obj.geometry.getAttribute('position');
+    const idx = obj.geometry.getIndex();
+    const triCount = idx ? idx.count / 3 : pos.count / 3;
+    const v = (i: number) =>
+      new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(obj.matrixWorld);
+    for (let t = 0; t < triCount; t++) {
+      const i0 = idx ? idx.getX(t * 3) : t * 3;
+      const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+      tris.push(new THREE.Triangle(v(i0), v(i1), v(i2)));
+    }
+  });
+  const q = new THREE.Vector3();
+  const hit = new THREE.Vector3();
+  const dists = points.map(([x, y, z]) => {
+    q.set(x, y, z);
+    let best = Infinity;
+    for (const tri of tris) {
+      tri.closestPointToPoint(q, hit);
+      const d = hit.distanceToSquared(q);
+      if (d < best) best = d;
+    }
+    return Math.sqrt(best);
+  });
+  dists.sort((a, b) => a - b);
+  return dists[dists.length >> 1];
+}
 
+/** Every `stride`-th visible render-strand root of a `ue5MetaHumanCentimeters` curves document. */
+function sampleRenderRootsCm(
+  doc: SerializedHairCurveDocument,
+  stride: number
+): [number, number, number][] {
+  const roots: [number, number, number][] = [];
+  const render = doc.strands.filter((s) => s.groom_guide === 0);
+  for (let i = 0; i < render.length; i += stride) {
+    const p = render[i].points;
+    roots.push([p[0], p[1], p[2]]);
+  }
+  return roots;
+}
 
+test(
+  'Unfitted "Source mesh" placement keeps the uploaded GLB meters, axes and origin; MetaHuman placement metadata inverts exactly (#2)',
+  { timeout: 60000 },
+  () => {
+    const bust = buildChromaKeyedHeadHairBeardBust();
+    // Real-scale head (meters, Y-up) moved off the origin, so the inverse must restore the original origin too
+    bust.group.position.set(0.37, -0.21, 0.29);
+    bust.group.updateMatrixWorld(true);
 
+    const cfg = createDefaultPipelineConfig();
+    cfg.trace.strandCount = 1200;
+    cfg.trace.segments = 12;
+    const pipeline = new Mesh2HairPipeline();
+    pipeline.setSource(bust.group, 'real_scale_offset_bust');
+    const out = pipeline.run(cfg);
+
+    try {
+      equal(pipeline.getTargetHead(), null);
+      equal(pipeline.getUnfittedExportFrame(), 'metaHumanApprox');
+
+      const exportDoc = (
+        frame?: 'ue5InterchangeXZY' | 'ue5XForwardZNegXY',
+        transform = createDefaultGroomExportTransform()
+      ) =>
+        pipeline.exportCurvesJSON(
+          100000,
+          'ue5MetaHumanCentimeters',
+          cfg.geometry.strandWidth,
+          createGroomExportFilter('allHair'),
+          transform,
+          cfg.geometry.facialStrandWidth,
+          cfg.geometry.tipTaperPower,
+          frame,
+          cfg.geometry.physicalFiberDiameterMm
+        );
+
+      // Default (unchanged): approximate MetaHuman placement, plus the metadata needed to invert it
+      const approxDoc = exportDoc();
+      equal(approxDoc.exportTransform.unfittedFrame, 'metaHumanApprox');
+      equal(approxDoc.exportTransform.pivotZCm, 150);
+      ok(approxDoc.normalization, 'unfitted JSON must carry the source normalization');
+      const base = approxDoc.exportTransform.baseCmPerNormalizedUnit!;
+      const pivot = approxDoc.exportTransform.pivotNormalized!;
+      ok(base > 0 && pivot.length === 3);
+
+      // Source mesh placement, UE 5.8 Interchange axes (x, y, z) -> (x, z, y) * 100
+      pipeline.setUnfittedExportFrame('sourceMesh');
+      const srcDoc = exportDoc('ue5InterchangeXZY');
+      equal(srcDoc.exportTransform.unfittedFrame, 'sourceMesh');
+      equal(srcDoc.exportTransform.sourceImportFrame, 'ue5InterchangeXZY');
+      equal(srcDoc.strands.length, approxDoc.strands.length);
+
+      const toGltfInterchange = ([x, y, z]: [number, number, number]) =>
+        [x / 100, z / 100, y / 100] as [number, number, number];
+      const toGltfXForward = ([x, y, z]: [number, number, number]) =>
+        [-y / 100, z / 100, x / 100] as [number, number, number];
+
+      // Independent ground truth: the source bust triangles, in their own world space
+      const srcRoots = sampleRenderRootsCm(srcDoc, 6).map(toGltfInterchange);
+      const srcMedianM = medianDistanceToMeshM(bust.group, srcRoots);
+      const approxRoots = sampleRenderRootsCm(approxDoc, 6).map(toGltfInterchange);
+      const approxMedianM = medianDistanceToMeshM(bust.group, approxRoots);
+      ok(
+        srcMedianM < 0.006,
+        `Source mesh roots must sit on the source bust (median ${(srcMedianM * 1000).toFixed(2)} mm)`
+      );
+      ok(
+        approxMedianM > 0.1,
+        `MetaHuman placement is expected away from the source bust (median ${(approxMedianM * 1000).toFixed(1)} mm)`
+      );
+
+      // X-Forward axes (x, y, z) -> (z, -x, y) * 100 land on the same source points
+      const xfwdDoc = exportDoc('ue5XForwardZNegXY');
+      equal(xfwdDoc.exportTransform.sourceImportFrame, 'ue5XForwardZNegXY');
+      let maxAxisDiffCm = 0;
+      for (let i = 0; i < srcDoc.strands.length; i++) {
+        const a = srcDoc.strands[i].points;
+        const b = xfwdDoc.strands[i].points;
+        for (let k = 0; k < a.length; k += 3) {
+          const ga = toGltfInterchange([a[k], a[k + 1], a[k + 2]]);
+          const gb = toGltfXForward([b[k], b[k + 1], b[k + 2]]);
+          maxAxisDiffCm = Math.max(
+            maxAxisDiffCm,
+            Math.abs(ga[0] - gb[0]) * 100,
+            Math.abs(ga[1] - gb[1]) * 100,
+            Math.abs(ga[2] - gb[2]) * 100
+          );
+        }
+      }
+      ok(
+        maxAxisDiffCm < 1e-3,
+        `Both import axes must map back to the same source points (max ${maxAxisDiffCm} cm)`
+      );
+
+      // A MetaHuman-placed document with a custom transform (values that do not survive 5-decimal rounding),
+      // inverted with its own metadata only, lands exactly on the source-frame document
+      pipeline.setUnfittedExportFrame('metaHumanApprox');
+      const oddTransform = {
+        scale: 1.0000037,
+        offsetXCm: 1.2345678,
+        offsetYCm: -0.0000042,
+        offsetZCm: 2.7182818,
+      };
+      const movedDoc = exportDoc(undefined, oddTransform);
+      pipeline.setUnfittedExportFrame('sourceMesh');
+      const mxf = movedDoc.exportTransform;
+      equal(mxf.scale, oddTransform.scale);
+      equal(mxf.offsetCm[2], oddTransform.offsetZCm);
+      const cmPerUnit = mxf.baseCmPerNormalizedUnit! * mxf.scale;
+      const pivotUe = mxf.pivotUE5Cm!;
+      const mPivot = mxf.pivotNormalized!;
+      const s = movedDoc.normalization!.scale;
+      const [ox, oy, oz] = movedDoc.normalization!.offset;
+      let maxInverseDiffCm = 0;
+      for (let i = 0; i < movedDoc.strands.length; i++) {
+        const a = movedDoc.strands[i].points;
+        const b = srcDoc.strands[i].points;
+        for (let k3 = 0; k3 < a.length; k3 += 3) {
+          const dx = (a[k3] - pivotUe[0]) / cmPerUnit;
+          const dy = (a[k3 + 1] - pivotUe[1]) / cmPerUnit;
+          const dz = (a[k3 + 2] - pivotUe[2]) / cmPerUnit;
+          const nx = mPivot[0] - dy;
+          const ny = mPivot[1] + dz;
+          const nz = mPivot[2] + dx;
+          const g = [nx / s - ox, ny / s - oy, nz / s - oz];
+          const gb = toGltfInterchange([b[k3], b[k3 + 1], b[k3 + 2]]);
+          for (let c = 0; c < 3; c++) {
+            maxInverseDiffCm = Math.max(maxInverseDiffCm, Math.abs(g[c] - gb[c]) * 100);
+          }
+        }
+      }
+      ok(
+        maxInverseDiffCm < 1e-3,
+        `MetaHuman metadata must invert onto source coordinates (max ${maxInverseDiffCm} cm)`
+      );
+    } finally {
+      bust.dispose();
+    }
+  }
+);
+
+test(
+  'Unfitted "Source mesh" placement: export transform, preview, Blender meters and Direct .ABC stay consistent; projects persist the choice (#2)',
+  { timeout: 30000 },
+  () => {
+    const bust = buildChromaKeyedHeadHairBeardBust();
+    bust.group.position.set(-0.12, 0.08, 0.4);
+    bust.group.updateMatrixWorld(true);
+    const cfg = createDefaultPipelineConfig();
+    cfg.trace.strandCount = 700;
+    cfg.trace.segments = 10;
+    const pipeline = new Mesh2HairPipeline();
+    pipeline.setSource(bust.group, 'source_frame_consistency');
+    const out = pipeline.run(cfg);
+
+    try {
+      const sourceMeshFrame = {
+        normalizationScale: out.surface.normalizationScale,
+        normalizationOffset: out.surface.normalizationOffset,
+      };
+      const s = sourceMeshFrame.normalizationScale;
+      const [ox, oy, oz] = sourceMeshFrame.normalizationOffset;
+      const transform = { scale: 1.2, offsetXCm: 3.5, offsetYCm: -2, offsetZCm: 7.25 };
+
+      for (const frame of ['ue5InterchangeXZY', 'ue5XForwardZNegXY'] as const) {
+        const identity = buildUnifiedGroomExportPayload(out.strands, {
+          volume: out.volume,
+          sourceMeshFrame,
+          targetImportFrame: frame,
+        });
+        const moved = buildUnifiedGroomExportPayload(out.strands, {
+          volume: out.volume,
+          sourceMeshFrame,
+          targetImportFrame: frame,
+          exportTransform: transform,
+        });
+        equal(identity.unfittedFrame, 'sourceMesh');
+        const gltfToUe = (g: number[]) =>
+          frame === 'ue5XForwardZNegXY'
+            ? [g[2] * 100, -g[0] * 100, g[1] * 100]
+            : [g[0] * 100, g[2] * 100, g[1] * 100];
+
+        const set = moved.renderStrands;
+        let maxPreviewDiffCm = 0;
+        let maxBlenderDiffM = 0;
+        for (let v = 0; v < set.curveCount * set.pointsPerStrand; v++) {
+          const i3 = v * 3;
+          // Preview (normalized viewport) is exactly the normalization of the exported point
+          const ue = gltfToUe([
+            set.previewPositions[i3] / s - ox,
+            set.previewPositions[i3 + 1] / s - oy,
+            set.previewPositions[i3 + 2] / s - oz,
+          ]);
+          for (let c = 0; c < 3; c++) {
+            maxPreviewDiffCm = Math.max(
+              maxPreviewDiffCm,
+              Math.abs(ue[c] - set.ue5PositionsCm[i3 + c])
+            );
+          }
+          maxBlenderDiffM = Math.max(
+            maxBlenderDiffM,
+            Math.abs(set.blenderPositionsM[i3] + set.ue5PositionsCm[i3 + 1] * 0.01),
+            Math.abs(set.blenderPositionsM[i3 + 1] + set.ue5PositionsCm[i3] * 0.01),
+            Math.abs(set.blenderPositionsM[i3 + 2] - set.ue5PositionsCm[i3 + 2] * 0.01)
+          );
+        }
+        ok(maxPreviewDiffCm < 1e-3, `${frame}: preview must match export (max ${maxPreviewDiffCm} cm)`);
+        ok(maxBlenderDiffM < 1e-6, `${frame}: Blender meters must derive from UE5 cm (max ${maxBlenderDiffM} m)`);
+
+        // Scale acts around one pivot and offsets add in UE5 cm: p1 = pivot + (p0 - pivot) * scale + offset.
+        // Solve the pivot from the first point, then check every other point against it.
+        const idSet = identity.renderStrands;
+        const p0 = idSet.ue5PositionsCm;
+        const p1 = set.ue5PositionsCm;
+        const offs = [transform.offsetXCm, transform.offsetYCm, transform.offsetZCm];
+        const pivotCm = [0, 1, 2].map(
+          (c) => (p1[c] - offs[c] - p0[c] * transform.scale) / (1 - transform.scale)
+        );
+        let maxAffineDiffCm = 0;
+        for (let v = 0; v < idSet.curveCount * idSet.pointsPerStrand; v++) {
+          for (let c = 0; c < 3; c++) {
+            const expected = pivotCm[c] + (p0[v * 3 + c] - pivotCm[c]) * transform.scale + offs[c];
+            maxAffineDiffCm = Math.max(maxAffineDiffCm, Math.abs(expected - p1[v * 3 + c]));
+          }
+        }
+        ok(maxAffineDiffCm < 2e-3, `${frame}: export transform must be one uniform scale + offset (max ${maxAffineDiffCm} cm)`);
+        ok(
+          Math.abs(moved.pivotZCm - (pivotCm[2] + transform.offsetZCm)) < 0.02,
+          `${frame}: pivotZCm must report the source-frame pivot (${moved.pivotZCm} vs ${pivotCm[2] + transform.offsetZCm})`
+        );
+
+        // Direct .ABC carries the same source-frame coordinates
+        const abc = inspectAlembicGroomArchive(
+          serializeStrandCloudToAlembicBytes(out.strands, {
+            coordinateSpace: 'ue5MetaHumanCentimeters',
+            volume: out.volume,
+            sourceMeshFrame,
+            targetImportFrame: frame,
+            exportTransform: transform,
+          })
+        );
+        const abcPos = abc.objects.RenderStrands.positions;
+        equal(abcPos.length, p1.length);
+        for (let i = 0; i < abcPos.length; i++) {
+          if (abcPos[i] !== p1[i]) {
+            throw new Error(`${frame}: .ABC position ${i} differs: ${abcPos[i]} vs ${p1[i]}`);
+          }
+        }
+      }
+
+      // Normalized JSON reports the source unit scale; fitted targets would ignore the source frame
+      pipeline.setUnfittedExportFrame('sourceMesh');
+      const normDoc = pipeline.exportCurvesJSON(100000, 'threeYUpNormalized');
+      ok(Math.abs(normDoc.unitScaleToMeters - 1 / s) < 1e-9);
+      equal(normDoc.exportTransform.unfittedFrame, 'sourceMesh');
+      ok(
+        pipeline
+          .exportBlenderMetaHumanScript('a.json', 'a.abc')
+          .includes('source mesh coordinates (glTF meters'),
+        'Blender script header must describe the source-mesh placement'
+      );
+
+      // Project files keep the choice; older files (no field) fall back to the MetaHuman default
+      const projectInput = {
+        sourceModelName: 'bust.glb',
+        activeExample: null,
+        activePreset: 'natural' as const,
+        config: cfg,
+        exportDestination: 'unreal' as const,
+        exportSpace: 'ue5MetaHumanCentimeters' as const,
+        exportFilter: createGroomExportFilter('allHair'),
+        exportTransform: createDefaultGroomExportTransform(),
+        targetImportFrame: 'ue5InterchangeXZY' as const,
+        referenceOverlayAdjustment: null,
+        referenceAnchors: null,
+      };
+      const saved = createProjectDocumentV1({
+        ...projectInput,
+        unfittedExportFrame: 'sourceMesh',
+      });
+      equal(
+        parseProjectFromJsonString(serializeProjectToJsonString(saved)).unfittedExportFrame,
+        'sourceMesh'
+      );
+      const legacy = JSON.parse(
+        serializeProjectToJsonString(createProjectDocumentV1(projectInput))
+      ) as Record<string, unknown>;
+      delete legacy.unfittedExportFrame;
+      equal(
+        parseProjectFromJsonString(JSON.stringify(legacy)).unfittedExportFrame,
+        'metaHumanApprox'
+      );
+    } finally {
+      bust.dispose();
+    }
+  }
+);
+
+test(
+  'Blender bundle decoder restores Source mesh coordinates from a normalized (threeYUpNormalized) curves JSON (#2)',
+  { timeout: 60000 },
+  () => {
+    const bust = buildChromaKeyedHeadHairBeardBust();
+    bust.group.position.set(0.42, -0.33, -0.18);
+    bust.group.updateMatrixWorld(true);
+    const cfg = createDefaultPipelineConfig();
+    cfg.trace.strandCount = 500;
+    cfg.trace.segments = 8;
+    const pipeline = new Mesh2HairPipeline();
+    pipeline.setSource(bust.group, 'normalized_bundle_source');
+    pipeline.run(cfg);
+    pipeline.setUnfittedExportFrame('sourceMesh');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'm2h-src-frame-'));
+    try {
+      const transform = { scale: 1.15, offsetXCm: 2.5, offsetYCm: -1.75, offsetZCm: 4 };
+      const scriptPath = path.join(tmpDir, 'import_bundle.py');
+      fs.writeFileSync(
+        scriptPath,
+        pipeline.exportBlenderMetaHumanScript('bundle.json', 'bundle.abc', 'en', null, transform),
+        'utf-8'
+      );
+
+      for (const frame of ['ue5InterchangeXZY', 'ue5XForwardZNegXY'] as const) {
+        const docFor = (space: 'threeYUpNormalized' | 'ue5MetaHumanCentimeters') =>
+          pipeline.exportCurvesJSON(
+            100000,
+            space,
+            cfg.geometry.strandWidth,
+            createGroomExportFilter('allHair'),
+            transform,
+            cfg.geometry.facialStrandWidth,
+            cfg.geometry.tipTaperPower,
+            frame,
+            cfg.geometry.physicalFiberDiameterMm
+          );
+        const normDoc = docFor('threeYUpNormalized');
+        const ueDoc = docFor('ue5MetaHumanCentimeters');
+        const jsonPath = path.join(tmpDir, `${frame}.json`);
+        const reportPath = path.join(tmpDir, `${frame}-report.json`);
+        fs.writeFileSync(jsonPath, JSON.stringify(normDoc), 'utf-8');
+
+        const harnessPath = path.join(tmpDir, `${frame}-harness.py`);
+        fs.writeFileSync(
+          harnessPath,
+          `import json, runpy, sys, types
+sys.modules["bpy"] = types.ModuleType("bpy")
+ns = runpy.run_path(${JSON.stringify(scriptPath)}, run_name="mesh2hair_decoder_test")
+with open(${JSON.stringify(jsonPath)}, "r", encoding="utf-8") as f:
+    doc = json.load(f)
+source_frame = ns["resolve_source_frame"](doc)
+xf_doc = doc.get("exportTransform") or {}
+ue = []
+for s in doc["strands"]:
+    pts = s["points"]
+    for i in range(0, len(pts), 3):
+        _, (ux, uy, uz) = ns["decode_point_to_upright_blender_m_and_ue5_cm"](
+            float(pts[i]), float(pts[i + 1]), float(pts[i + 2]),
+            doc["coordinateSpace"], float(doc["unitScaleToMeters"]),
+            target_import_frame=xf_doc.get("targetImportFrame"),
+            source_frame=source_frame,
+        )
+        ue.extend([ux, uy, uz])
+with open(${JSON.stringify(reportPath)}, "w", encoding="utf-8") as f:
+    json.dump({"has_source_frame": source_frame is not None, "ue": ue}, f)
+`,
+          'utf-8'
+        );
+        const res = spawnSync('python3', [harnessPath], { encoding: 'utf-8' });
+        equal(res.status, 0, `python3 decoder harness failed: ${res.stderr || res.stdout}`);
+
+        const report = JSON.parse(fs.readFileSync(reportPath, 'utf-8')) as {
+          has_source_frame: boolean;
+          ue: number[];
+        };
+        equal(report.has_source_frame, true, `${frame}: decoder must detect the source mesh frame`);
+        const expected = ueDoc.strands.flatMap((st) => st.points);
+        equal(report.ue.length, expected.length);
+        let maxDiffCm = 0;
+        for (let i = 0; i < expected.length; i++) {
+          maxDiffCm = Math.max(maxDiffCm, Math.abs(report.ue[i] - expected[i]));
+        }
+        ok(
+          maxDiffCm < 1e-3,
+          `${frame}: decoded UE5 cm must match the Direct export (max ${maxDiffCm} cm)`
+        );
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      bust.dispose();
+    }
+  }
+);

@@ -139,6 +139,12 @@ export interface TranslationCatalog {
       autoPrefix: string;
       femaleHead: string;
       maleHead: string;
+      undeterminedHead: string;
+      archetypeEvidence: {
+        facialHair: string;
+        longHair: string;
+        none: string;
+      };
       archetypeOptions: {
         auto: string;
         female: string;
@@ -326,6 +332,7 @@ export interface TranslationCatalog {
       targetImportFrameLabel: string;
       targetImportFrameInterchange: string;
       targetImportFrameXForward: string;
+      sourceImportFrameLabel: string;
       targetHeadFittedSuffix: string;
       targetHeadResidualP95: string;
       targetHeadResidualMax: string;
@@ -355,6 +362,8 @@ export interface TranslationCatalog {
       exportOffsetXLabel: string;
       exportOffsetYLabel: string;
       exportOffsetZLabel: string;
+      exportOffsetXLabelInterchange: string;
+      exportOffsetYLabelInterchange: string;
       exportBoundsTitle: string;
       exportGuidesCountSuffix: string;
       exportAbcBtn: string;
@@ -408,7 +417,12 @@ export interface TranslationCatalog {
       replaceBtn: string;
       clearBtn: string;
       unfittedStatus: string;
+      unfittedSourceStatus: string;
       unfittedDetail: string;
+      unfittedSourceDetail: string;
+      unfittedFrameLabel: string;
+      unfittedFrameMetaHuman: string;
+      unfittedFrameSource: string;
       fittingProgress: string;
       fittedSuccess: string;
       fittedAnchorsSuccess: string;
